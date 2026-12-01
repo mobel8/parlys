@@ -72,6 +72,7 @@ export class InterpretPlayer {
   /** Fallback mode: accumulate into a single Blob, play at end. */
   private readonly fallbackBytes: Uint8Array[] = [];
   private useFallback = false;
+  private objectUrl: string | null = null;
 
   /** Whether playback has been authorized (auto-start or explicit `start()`). */
   private started: boolean;
@@ -106,6 +107,7 @@ export class InterpretPlayer {
       const a = this.audio as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
       if (typeof a.setSinkId === 'function') {
         a.setSinkId(options.sinkId).catch((err) => {
+          if (this.disposed) return;
           const msg = err?.message || String(err);
           console.warn('[interpret-player] setSinkId failed:', msg);
           // Non-fatal: playback continues on the default device. We surface
@@ -122,8 +124,9 @@ export class InterpretPlayer {
         && 'MediaSource' in window
         && (window as any).MediaSource.isTypeSupported?.(MIME)) {
       this.mediaSource = new MediaSource();
-      this.audio.src = URL.createObjectURL(this.mediaSource);
+      this.setObjectUrl(this.mediaSource);
       this.mediaSource.addEventListener('sourceopen', () => {
+        if (this.disposed || !this.mediaSource) return;
         try {
           const sb = this.mediaSource!.addSourceBuffer(MIME);
           sb.mode = 'sequence';
@@ -134,7 +137,8 @@ export class InterpretPlayer {
           // Some platforms refuse to add an MP3 SourceBuffer even when
           // isTypeSupported returns true — fall back to Blob playback.
           this.useFallback = true;
-          this.events.onError?.(new Error(`addSourceBuffer failed: ${err?.message || err}`));
+          this.fallbackBytes.push(...this.pendingChunks.splice(0));
+          if (this.ended) this.finishFallback();
         }
       });
     } else {
@@ -145,7 +149,7 @@ export class InterpretPlayer {
 
   /** Feed an inbound IPC chunk. Silently ignores chunks for other requestIds. */
   push(evt: InterpretChunkEvent): void {
-    if (this.disposed) return;
+    if (this.disposed || this.ended) return;
     if (evt.requestId !== this.requestId) return;
     if (evt.error) {
       this.events.onError?.(new Error(evt.error));
@@ -168,33 +172,12 @@ export class InterpretPlayer {
     }
 
     if (evt.done) {
-      if (this.useFallback) {
-        // Build a final blob URL and play.
-        try {
-          const blob = new Blob(this.fallbackBytes as BlobPart[], { type: 'audio/mpeg' });
-          this.audio.src = URL.createObjectURL(blob);
-          this.audio.play().catch((err) => {
-            this.events.onError?.(new Error(`Fallback play failed: ${err?.message || err}`));
-          });
-        } catch (err: any) {
-          this.events.onError?.(new Error(`Fallback assembly failed: ${err?.message || err}`));
-        }
-      } else if (this.mediaSource && this.mediaSource.readyState === 'open') {
-        // Defer endOfStream() until any pending append flushes.
-        const finish = () => {
-          try {
-            if (this.mediaSource && this.mediaSource.readyState === 'open') {
-              this.mediaSource.endOfStream();
-            }
-          } catch { /* ignore — some browsers throw if already closed */ }
-        };
-        if (this.sourceBuffer && this.sourceBuffer.updating) {
-          this.sourceBuffer.addEventListener('updateend', finish, { once: true });
-        } else {
-          finish();
-        }
-      }
       this.ended = true;
+      if (this.useFallback) {
+        this.finishFallback();
+      } else {
+        this.flushPending();
+      }
     }
   }
 
@@ -217,6 +200,7 @@ export class InterpretPlayer {
    * already running). Rejects if the browser blocks playback.
    */
   start(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     if (this.started) {
       // Already playing (or ended) — just return a resolved promise so
       // callers can await unconditionally.
@@ -227,8 +211,12 @@ export class InterpretPlayer {
     // If the SourceBuffer (or fallback blob) is ready, `.play()`
     // actually begins playback. If not yet, autoplay=true will kick
     // it in when the first data lands.
+    // Fallback has no playable source until all bytes have arrived.
+    if (this.useFallback && !this.ended) return Promise.resolve();
     const p = this.audio.play();
-    return p instanceof Promise ? p.catch(() => { /* blocked → onerror handles surfacing */ }) : Promise.resolve();
+    return p instanceof Promise ? p.catch((err) => {
+      if (!this.disposed) this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }) : Promise.resolve();
   }
 
   /** True if the player has been authorized to play. */
@@ -240,6 +228,8 @@ export class InterpretPlayer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.audio.onerror = null;
+    this.audio.onended = null;
     try {
       this.audio.pause();
       this.audio.removeAttribute('src');
@@ -254,11 +244,42 @@ export class InterpretPlayer {
     this.sourceBuffer = null;
     this.pendingChunks.length = 0;
     this.fallbackBytes.length = 0;
+    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    this.objectUrl = null;
+  }
+
+  private setObjectUrl(source: Blob | MediaSource): void {
+    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    this.objectUrl = URL.createObjectURL(source);
+    this.audio.src = this.objectUrl;
+  }
+
+  private finishFallback(): void {
+    if (this.disposed) return;
+    if (this.fallbackBytes.length === 0) { this.events.onEnd?.(); return; }
+    try {
+      this.setObjectUrl(new Blob(this.fallbackBytes as BlobPart[], { type: 'audio/mpeg' }));
+      this.fallbackBytes.length = 0;
+      if (this.started) {
+        void this.audio.play().catch((err) => {
+          if (!this.disposed) this.events.onError?.(new Error(`Fallback play failed: ${err?.message || err}`));
+        });
+      }
+    } catch (err: any) {
+      this.events.onError?.(new Error(`Fallback assembly failed: ${err?.message || err}`));
+    }
   }
 
   private flushPending(): void {
     const sb = this.sourceBuffer;
-    if (!sb || sb.updating || this.pendingChunks.length === 0) return;
+    if (this.disposed || !sb || sb.updating) return;
+    if (this.pendingChunks.length === 0) {
+      if (this.ended && this.mediaSource?.readyState === 'open') {
+        try { this.mediaSource.endOfStream(); } catch { /* already closed */ }
+        if (this.firstChunkAt === 0) this.events.onEnd?.();
+      }
+      return;
+    }
     const next = this.pendingChunks.shift()!;
     try {
       // Pass an ArrayBuffer explicitly (not the Uint8Array view) to
@@ -332,7 +353,7 @@ export class InterpretPlayerQueue {
   advance(player: InterpretPlayer): void {
     const wasHead = this.queue[0] === player;
     const i = this.queue.indexOf(player);
-    if (i >= 0) this.queue.splice(i, 1);
+    if (i >= 0) { this.queue.splice(i, 1); player.dispose(); }
     if (wasHead) {
       const next = this.queue[0];
       if (next && !next.hasStarted()) {
@@ -351,7 +372,7 @@ export class InterpretPlayerQueue {
    * active players the queue ever holds.
    */
   route(evt: InterpretChunkEvent): void {
-    for (const p of this.queue) p.push(evt);
+    for (const p of [...this.queue]) p.push(evt);
   }
 
   /** Tear everything down. Safe to call repeatedly. */

@@ -154,6 +154,11 @@ export function getSettings(): Settings {
 export function setSettings(patch: Partial<Settings>): Settings {
   const current = getSettings();
   const next = { ...current, ...patch };
+  // Settings IPC accepts partial nested objects. Preserve the sibling
+  // values (including other providers' keys) when updating a single field.
+  if (patch.themeEffects) next.themeEffects = { ...current.themeEffects, ...patch.themeEffects };
+  if (patch.ttsVoiceId) next.ttsVoiceId = { ...current.ttsVoiceId, ...patch.ttsVoiceId };
+  if (patch.ttsApiKey) next.ttsApiKey = { ...current.ttsApiKey, ...patch.ttsApiKey };
   (store() as any).set('settings', next);
   return next;
 }

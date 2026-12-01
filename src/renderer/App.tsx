@@ -12,7 +12,7 @@ import { applyTheme } from './lib/theme';
 import { getTheme, DEFAULT_EFFECTS } from '../shared/themes';
 
 export default function App() {
-  const { view, settings, setView, loadSettings, loadHistory, setSettingsFromBroadcast } = useStore();
+  const { view, settings, setView, loadSettings, loadHistory, setSettingsFromBroadcast, recState } = useStore();
 
   useEffect(() => {
     loadSettings();
@@ -82,6 +82,8 @@ export default function App() {
   // windows, giving the 120 ms CSS transition time to play.
   useEffect(() => {
     const unsub = window.parlys?.onDensitySwapOut?.(() => {
+      const state = useStore.getState().recState;
+      if (state === 'recording' || state === 'processing') return;
       document.documentElement.classList.add('is-leaving');
     });
     return () => { try { unsub?.(); } catch { /* ignore */ } };
@@ -146,11 +148,11 @@ export default function App() {
         <div className="flex-1 flex min-h-0">
           <Sidebar />
           <main id="main-content" className="flex-1 min-w-0 min-h-0 overflow-auto">
-            <div key={view} className="h-full">
-              {view === 'main' && <MainView />}
-              {view === 'settings' && <SettingsView />}
-              {view === 'history' && <HistoryView />}
+            <div hidden={view !== 'main'} className="h-full">
+              {(view === 'main' || recState !== 'idle') && <MainView />}
             </div>
+            {view === 'settings' && <div className="h-full"><SettingsView /></div>}
+            {view === 'history' && <div className="h-full"><HistoryView /></div>}
           </main>
         </div>
         <StatusBar />

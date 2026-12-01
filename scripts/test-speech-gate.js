@@ -255,5 +255,24 @@ const rnd = mulberry32(0xC0FFEE);
   check('frame series: silence only → no speech, no spec trigger', fs.hasSpeech === false && fs.firstSpeechFrame === -1);
 }
 
+{
+  const a = [];
+  pushNoise(a, 600, 0.0005, rnd);
+  pushSpeech(a, 900, 0.016);
+  pushNoise(a, 1000, 0.0005, rnd);
+  pushSpeech(a, 900, 0.018);
+  pushNoise(a, 500, 0.0005, rnd);
+  const result = analyzeSpeech(toPcm(a), SR);
+  check('low-gain dictation retains both phrases across a pause',
+    result.hasSpeech && result.speechIntervalsMs.length === 2 &&
+    result.trimStart < 0.7 * SR && result.trimEnd > 3.25 * SR);
+}
+
+{
+  const frames = [...Array(40).fill(0.0005), ...Array(60).fill(0.005), ...Array(40).fill(0.0005)];
+  check('quiet steady hum switching on after silence stays gated',
+    !analyzeFrameSeries(frames).hasSpeech);
+}
+
 console.log(failures === 0 ? '\nALL SPEECH-GATE TESTS PASSED' : `\n${failures} FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);

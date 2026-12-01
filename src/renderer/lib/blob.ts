@@ -1,3 +1,5 @@
+import { MAX_DICTATION_WAV_BYTES } from '../../shared/types';
+
 /**
  * Tiny blob utilities shared by the audio pipeline.
  *
@@ -30,4 +32,10 @@ export function blobToBase64(blob: Blob): Promise<string> {
     reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(blob);
   });
+}
+export function dictationToBase64(blob: Blob): Promise<string> {
+  if (blob.size > MAX_DICTATION_WAV_BYTES) {
+    throw new Error('Cette dictée dépasse la taille maximale de transcription. Vous pouvez enregistrer son audio complet.');
+  }
+  return blobToBase64(blob);
 }

@@ -114,3 +114,7 @@ hallucinations the regexes can't list (bare "Merci." is legitimate
 dictation, it can never be blacklisted). And never run the post-process LLM
 on an empty transcription: asked to reformulate nothing, it invents
 pleasantries.
+
+
+## Long transcription reports must include real delivery (2026-11-05)
+Synthetic PCM and successful provider output do not prove that the user receives a whole dictation. On recurrence inspect the actual most-recent runtime error, complete history text, and delivery method before changing audio. A real69s transcription succeeded but Unicode key injection aborted after focus loss. Test the entire paste/typing delivery into a controlled Windows target, including long multiline content. Never claim the user-visible problem fixed solely from audio/backend tests.

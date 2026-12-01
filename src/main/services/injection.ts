@@ -1,5 +1,5 @@
 import { app, clipboard, BrowserWindow } from 'electron';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { platform } from 'os';
 import { appendFileSync } from 'fs';
 import { join } from 'path';
@@ -23,9 +23,6 @@ function diagLog(...parts: unknown[]): void {
     appendFileSync(join(app.getPath('userData'), 'inject-debug.log'), line);
   } catch { /* best-effort */ }
 }
-
-/** Win32 ShowWindow verbs we actually use. */
-const SW_RESTORE = 9;
 
 /**
  * Modifier keys that MUST be physically released before we inject
@@ -55,7 +52,7 @@ function heldModifiers(w: any): number[] {
   for (const vk of MODIFIER_VKS) {
     try {
       if ((w.GetAsyncKeyState(vk) & 0x8000) !== 0) held.push(vk);
-    } catch { /* treat unreadable as released */ }
+    } catch { throw new Error('Impossible de vérifier les touches du raccourci.'); }
   }
   return held;
 }
@@ -67,14 +64,11 @@ function heldModifiers(w: any): number[] {
  * Strategy: poll every 5 ms (near-zero cost, near-zero added latency once
  * the user's fingers lift — the common case is 0 iterations because the
  * user already released, or ~10-20 iterations ≈ 50-100 ms while the finger
- * comes up). If the user is still holding the combo after the timeout,
- * force-release with synthetic KEYUPs and proceed: the target then sees
- * the modifiers as up for the duration of the injection. The user's real
- * key release afterwards produces an unmatched WM_KEYUP, which apps
- * ignore.
+ * comes up). If the user keeps holding the combo past the timeout, leave
+ * the text in the clipboard and report a failed insertion.
  */
 async function waitModifiersReleased(w: any): Promise<void> {
-  if (!w?.GetAsyncKeyState) return; // old koffi surface — nothing we can do
+  if (!w?.GetAsyncKeyState) throw new Error('Impossible de vérifier les touches du raccourci.');
   const start = Date.now();
   let held = heldModifiers(w);
   if (held.length === 0) return;
@@ -84,14 +78,7 @@ async function waitModifiersReleased(w: any): Promise<void> {
     held = heldModifiers(w);
   }
   if (held.length > 0) {
-    // Timeout: user is deliberately holding the combo. Force the keys up
-    // so the injection still lands as plain text.
-    for (const vk of held) {
-      try { w.keybd_event(vk, 0, VK.KEYEVENTF_KEYUP, 0); } catch {}
-    }
-    diagLog(`modifiers force-released after ${Date.now() - start} ms: [${held.map((v) => '0x' + v.toString(16)).join(',')}]`);
-    // Give the input queue a beat to process the keyups before we inject.
-    await new Promise((r) => setTimeout(r, 10));
+    throw new Error('Insertion annulée : les touches du raccourci sont encore enfoncées. Le texte reste dans le presse-papiers.');
   } else {
     diagLog(`modifiers released after ${Date.now() - start} ms`);
   }
@@ -113,7 +100,17 @@ export function copyToClipboard(text: string): void {
  * We do NOT restore the previous clipboard: users expect the transcription
  * to remain available for re-pasting.
  */
-export async function injectText(text: string): Promise<void> {
+let injectionTail: Promise<void> = Promise.resolve();
+
+export function injectText(text: string): Promise<void> {
+  const safe = sanitizeInjectionText(text);
+  const target = platform() === 'win32' ? getLastExternalHwnd() : null;
+  const task = injectionTail.then(() => performInjection(safe, target));
+  injectionTail = task.catch(() => {});
+  return task;
+}
+
+async function performInjection(text: string, targetHwnd: string | null): Promise<void> {
   // Strip C0 control chars + Unicode bidi-override marks (Trojan Source)
   // before the clipboard write. Defense-in-depth against LLM hallucinations
   // or replacements rules that would inject hidden control bytes — these
@@ -121,6 +118,7 @@ export async function injectText(text: string): Promise<void> {
   // app. Keep tab/LF/CR (legitimate whitespace).
   const safe = sanitizeInjectionText(text);
   clipboard.writeText(safe);
+  if (!safe) return;
   diagLog(`called len=${safe.length} preview="${safe.slice(0, 40)}"`);
 
   // Blur our windows so focus can move to the target app.
@@ -130,7 +128,9 @@ export async function injectText(text: string): Promise<void> {
 
   const os = platform();
   if (os === 'win32') {
-    const targetHwnd = getLastExternalHwnd();
+    if (!targetHwnd || !/^\d+$/.test(targetHwnd) || BigInt(targetHwnd) <= 0n) {
+      throw new Error('Insertion annulée : aucune fenêtre cible identifiée. Le texte reste dans le presse-papiers.');
+    }
     // Per-user injection mode. `paste` (Ctrl+V) is fast and the historical
     // default; `type` writes each character via SendInput KEYEVENTF_UNICODE
     // and is the ONLY thing that works inside terminal TUI apps (Claude
@@ -145,7 +145,7 @@ export async function injectText(text: string): Promise<void> {
       if (!ok) {
         // If SendInput Unicode is unavailable (no koffi, etc.) fall back to
         // paste so at least the clipboard is populated for manual Ctrl+V.
-        await sendPasteNative(targetHwnd);
+        if (!(await sendPasteNative(targetHwnd))) await sendPastePowerShell(targetHwnd);
       }
     } else {
       const ok = await sendPasteNative(targetHwnd);
@@ -157,9 +157,9 @@ export async function injectText(text: string): Promise<void> {
     }
   } else if (os === 'darwin') {
     await new Promise((r) => setTimeout(r, 80));
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       exec(`osascript -e 'tell application "System Events" to keystroke "v" using command down'`, (err) => {
-        if (err) console.warn('[inject] osascript failed (Accessibility permission?):', err.message);
+        if (err) { reject(err); return; }
         resolve();
       });
     });
@@ -176,12 +176,12 @@ export async function injectText(text: string): Promise<void> {
         // ydotool key codes: 29=LeftCtrl, 47=V. Format: code:state (1=down, 0=up).
         const tryYdotool = await execAndCheck('ydotool key 29:1 47:1 47:0 29:0');
         if (!tryYdotool) {
-          console.warn('[inject] Wayland: neither wtype nor ydotool available — paste failed');
+          throw new Error('Insertion impossible : ni wtype ni ydotool ne fonctionnent.');
         }
       }
     } else {
-      await new Promise<void>((resolve) => exec('xdotool key ctrl+v', (err) => {
-        if (err) console.warn('[inject] xdotool failed:', err.message);
+      await new Promise<void>((resolve, reject) => exec('xdotool key ctrl+v', (err) => {
+        if (err) { reject(err); return; }
         resolve();
       }));
     }
@@ -303,7 +303,7 @@ async function forceFocus(w: any, hwnd: string): Promise<boolean> {
     } else {
       diagLog(`could not get fg thread id (current=${currentFg})`);
     }
-    if (!ok) console.log('[inject] SetForegroundWindow still 0 after attach — input may go to wrong window');
+    if (!ok) diagLog('SetForegroundWindow refused; foreground will be verified before dispatch');
     return true; // we attempted a foreground change
   } catch (e: any) {
     console.warn('[inject] forceFocus error:', e?.message || e);
@@ -311,99 +311,41 @@ async function forceFocus(w: any, hwnd: string): Promise<boolean> {
   }
 }
 
-async function sendPasteNative(hwnd: string | null): Promise<boolean> {
-  const w = getWin32();
-  if (!w) { diagLog('koffi unavailable, returning false'); return false; }
-
-  // Track whether we actually changed the foreground window. If the target
-  // was already foreground (the common case — the pill is shown via
-  // showInactive and never steals focus), there's NOTHING to settle and we
-  // can fire Ctrl+V immediately, shaving the focus-settle delay entirely.
-  let focusChanged = false;
-
-  try {
-    if (hwnd) {
-      try {
-        const h = BigInt(hwnd);
-        // Validate still a window (target may have closed between poll and now).
-        const valid = w.IsWindow(h);
-        diagLog(`IsWindow(${hwnd})=${valid}`);
-        if (valid) {
-          // Only un-minimise if the window is actually iconic. Calling
-          // ShowWindow(SW_SHOW) on a non-minimised window is NOT a
-          // no-op: fullscreen / exclusive apps redraw and can exit
-          // their fullscreen state. SW_RESTORE is the proper verb for
-          // "un-minimise without activating any more than necessary".
-          if (w.IsIconic(h)) {
-            w.ShowWindow(h, SW_RESTORE);
-            focusChanged = true;
-          }
-          // Only re-foreground the target if it's not already the
-          // foreground window. In the common case (user pressed the
-          // global shortcut, pill appeared via showInactive which
-          // doesn't steal focus), the target was foreground all along
-          // — calling SetForegroundWindow(target) then is redundant
-          // and triggers extra activation work that some fullscreen
-          // apps misinterpret as a focus-change, causing them to
-          // reposition or exit fullscreen.
-          const currentFgPtr = w.GetForegroundWindow();
-          const currentFg = pointerToHwnd(currentFgPtr, w);
-          diagLog(`currentFg=${currentFg} target=${hwnd} match=${currentFg === hwnd}`);
-          if (currentFg !== hwnd) {
-            const ok = w.SetForegroundWindow(h);
-            focusChanged = true;
-            diagLog(`SetForegroundWindow(${hwnd}) returned ${ok}`);
-            if (!ok) {
-              // SetForegroundWindow can fail due to Win32 focus-stealing
-              // prevention. We log and proceed — the paste may still
-              // land correctly because keybd_event targets whichever
-              // window currently has the keyboard focus.
-              console.log('[inject] SetForegroundWindow returned 0, proceeding anyway');
-            }
-          }
-        }
-      } catch (e: any) {
-        console.warn('[inject] foreground restore error:', e?.message || e);
-      }
-    }
-
-    // Only pay the focus-settle delay when we actually changed the
-    // foreground. Target already foreground (the pill's normal state) →
-    // zero wait, instant paste. When we did switch, 25 ms is enough on
-    // modern Windows for the activation to commit before the keystroke.
-    if (focusChanged) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-
-    // Re-sample the foreground right before the keystroke fires — this tells
-    // us where Ctrl+V is actually going to land, in case SetForegroundWindow
-    // silently failed (focus-steal prevention) or another app stole focus.
-    try {
-      const finalFgPtr = w.GetForegroundWindow();
-      const finalFg = pointerToHwnd(finalFgPtr, w);
-      diagLog(`pre-keystroke foreground=${finalFg}`);
-    } catch {}
-
-    // The user's hotkey modifiers may still be physically held (speculative
-    // STT pastes ~25 ms after the keypress). Injecting now would deliver
-    // Ctrl+Shift+V / Ctrl+Alt+V instead of Ctrl+V — wait for release first.
-    await waitModifiersReleased(w);
-
-    // Ctrl down, V down, V up, Ctrl up — deliver Ctrl+V.
-    w.keybd_event(VK.CONTROL, 0, 0, 0);
-    w.keybd_event(VK.V, 0, 0, 0);
-    w.keybd_event(VK.V, 0, VK.KEYEVENTF_KEYUP, 0);
-    w.keybd_event(VK.CONTROL, 0, VK.KEYEVENTF_KEYUP, 0);
-    diagLog('keybd_event Ctrl+V dispatched');
-
-    return true;
-  } catch (err: any) {
-    diagLog(`native paste error: ${err?.message || err}`);
-    console.warn('[inject] native paste error:', err?.message || err);
-    return false;
+function assertTargetForeground(w: any, hwnd: string | null): asserts hwnd is string {
+  if (!hwnd || !w.IsWindow(BigInt(hwnd))) throw new Error('Insertion annulée : la fenêtre cible a été fermée.');
+  if (pointerToHwnd(w.GetForegroundWindow(), w) !== hwnd) {
+    throw new Error('Insertion annulée : le focus ne correspond plus à la fenêtre cible.');
   }
 }
 
+async function sendPasteNative(hwnd: string | null): Promise<boolean> {
+  const w = getWin32();
+  if (!w || !w.SendInput) return false;
+  if (!hwnd) throw new Error('Insertion annulée : aucune fenêtre cible identifiée.');
+  const changed = await forceFocus(w, hwnd);
+  if (changed) await new Promise(resolve => setTimeout(resolve, 25));
+  await waitModifiersReleased(w);
+  assertTargetForeground(w, hwnd);
+  const inputs = [
+    w.makeKeyInput(VK.CONTROL, 0, 0),
+    w.makeKeyInput(VK.V, 0, 0),
+    w.makeKeyInput(VK.V, 0, VK.KEYEVENTF_KEYUP),
+    w.makeKeyInput(VK.CONTROL, 0, VK.KEYEVENTF_KEYUP),
+  ];
+  const sent = w.SendInput(inputs.length, inputs, w.inputStructSize);
+  if (sent !== inputs.length) {
+    // Release keys only; never replay Ctrl+V after a partial dispatch.
+    try {
+      w.keybd_event(VK.V, 0, VK.KEYEVENTF_KEYUP, 0);
+      w.keybd_event(VK.CONTROL, 0, VK.KEYEVENTF_KEYUP, 0);
+    } catch { /* preserve the original failure */ }
+    throw new Error(`Insertion automatique incomplète (${sent}/${inputs.length} événements). Le texte reste dans le presse-papiers.`);
+  }
+  // Enqueueing is confirmed; the target app still has to consume Ctrl+V.
+  // Keep the clipboard stable before a queued insertion may overwrite it.
+  await new Promise(resolve => setTimeout(resolve, 50));
+  return true;
+}
 /**
  * Type `text` into the target window one Unicode codepoint at a time via
  * SendInput with KEYEVENTF_UNICODE. Works in EVERY input target — regular
@@ -446,6 +388,7 @@ async function sendTextNative(text: string, hwnd: string | null): Promise<boolea
     // Ctrl+Shift+<char> — one shortcut per character. Wait until the
     // modifiers are up before typing.
     await waitModifiersReleased(w);
+    assertTargetForeground(w, hwnd);
 
     const KEYBDINPUT = (w as any)._KEYBDINPUT;
     const VK_RETURN = 0x0D;
@@ -454,7 +397,7 @@ async function sendTextNative(text: string, hwnd: string | null): Promise<boolea
     // emit each 16-bit code unit as its own SendInput event. The OS
     // reassembles the surrogate pair into the original codepoint.
     const codeUnits: number[] = [];
-    for (const ch of text) {
+    for (const ch of text.replace(/\r\n?/g, '\n')) {
       const cp = ch.codePointAt(0)!;
       if (ch === '\n') {
         codeUnits.push(-VK_RETURN); // negative sentinel = use VK, not Unicode
@@ -476,12 +419,21 @@ async function sendTextNative(text: string, hwnd: string | null): Promise<boolea
     const inputs: any[] = [];
     const flush = () => {
       if (inputs.length === 0) return;
+      assertTargetForeground(w, hwnd);
       // koffi marshals the JS array directly into a contiguous block of
       // `KEYBDINPUT_pad`-shaped structs because that's how we declared the
       // SendInput signature in win32.ts.
       const sent = w.SendInput(inputs.length, inputs, w.inputStructSize);
       if (sent !== inputs.length) {
         diagLog(`SendInput partial: ${sent}/${inputs.length}`);
+        if (sent > 0 && sent % 2 === 1) {
+          // Release the accepted final keydown, without replaying text.
+          const last = inputs[sent - 1];
+          try {
+            w.SendInput(1, [w.makeKeyInput(last.wVk, last.wScan, last.dwFlags | VK.KEYEVENTF_KEYUP)], w.inputStructSize);
+          } catch { /* preserve the original failure */ }
+        }
+        throw new Error(`Insertion automatique incomplète (${sent}/${inputs.length} événements). Du texte peut déjà avoir été inséré : aucun nouvel essai automatique.`);
       }
       inputs.length = 0;
     };
@@ -496,7 +448,13 @@ async function sendTextNative(text: string, hwnd: string | null): Promise<boolea
         inputs.push(w.makeKeyInput(0, cu, VK.KEYEVENTF_UNICODE));
         inputs.push(w.makeKeyInput(0, cu, VK.KEYEVENTF_UNICODE | VK.KEYEVENTF_KEYUP));
       }
-      if (inputs.length >= BATCH) flush();
+      if (inputs.length >= BATCH && !(cu >= 0xD800 && cu <= 0xDBFF)) {
+        flush();
+        // A long burst can fill the target's message queue while SendInput
+        // still reports success. Pace lengthy typing and recheck focus at
+        // each flush so the target has time to consume its input.
+        if (codeUnits.length > 1024) await new Promise(resolve => setTimeout(resolve, 40));
+      }
     }
     flush();
     diagLog(`sendTextNative typed ${text.length} chars`);
@@ -504,7 +462,7 @@ async function sendTextNative(text: string, hwnd: string | null): Promise<boolea
   } catch (err: any) {
     diagLog(`sendTextNative error: ${err?.message || err}`);
     console.warn('[inject] sendTextNative error:', err?.message || err);
-    return false;
+    throw err;
   }
 }
 
@@ -514,21 +472,22 @@ async function sendTextNative(text: string, hwnd: string | null): Promise<boolea
  * which is why the native path is strongly preferred.
  */
 function sendPastePowerShell(hwnd: string | null): Promise<void> {
-  return new Promise((resolve) => {
-    const setFg = hwnd
-      ? `$null = [Parlys.U]::SetForegroundWindow([IntPtr]${hwnd}); Start-Sleep -Milliseconds 60;`
-      : 'Start-Sleep -Milliseconds 80;';
-
+  return new Promise((resolve, reject) => {
     const script = [
-      `Add-Type -Namespace Parlys -Name U -MemberDefinition '[System.Runtime.InteropServices.DllImport(\\"user32.dll\\")] public static extern bool SetForegroundWindow(System.IntPtr hWnd);' -ErrorAction SilentlyContinue;`,
-      `Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue;`,
-      setFg,
+      `$ErrorActionPreference = 'Stop';`,
+      `Add-Type -Namespace Parlys -Name U -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hWnd); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindow(System.IntPtr hWnd); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow(); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);';`,
+      `Add-Type -AssemblyName System.Windows.Forms;`,
+      `$targetWindow = [IntPtr]${hwnd};`,
+      `if (-not [Parlys.U]::IsWindow($targetWindow)) { throw 'Fenetre cible fermee' };`,
+      `if ([Parlys.U]::GetForegroundWindow() -ne $targetWindow) { if (-not [Parlys.U]::SetForegroundWindow($targetWindow)) { throw 'Focus cible refuse' }; Start-Sleep -Milliseconds 60 };`,
+      `$startTime = [DateTime]::UtcNow; do { $heldKeys = @(16, 17, 18, 91, 92 | Where-Object { ([Parlys.U]::GetAsyncKeyState($_) -band 32768) -ne 0 }); if ($heldKeys.Count -eq 0) { break }; if (([DateTime]::UtcNow - $startTime).TotalMilliseconds -ge 800) { throw 'Touches de raccourci encore enfoncees' }; Start-Sleep -Milliseconds 5 } while ($true);`,
+      `if (-not [Parlys.U]::IsWindow($targetWindow) -or [Parlys.U]::GetForegroundWindow() -ne $targetWindow) { throw 'Focus cible perdu' };`,
       `[System.Windows.Forms.SendKeys]::SendWait('^v');`,
+      `Start-Sleep -Milliseconds 50;`,
     ].join(' ');
-
-    const cmd = `powershell -NoProfile -WindowStyle Hidden -Command "${script}"`;
-    exec(cmd, { windowsHide: true }, (err) => {
-      if (err) console.warn('[inject] PS fallback error:', err.message);
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], { windowsHide: true, timeout: 5000 }, (err) => {
+      if (err) { reject(err); return; }
       resolve();
     });
   });

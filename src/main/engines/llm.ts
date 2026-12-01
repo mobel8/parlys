@@ -8,6 +8,7 @@
 // runtime.log alone — missing API key, HTTP error, empty choice, etc.
 
 import { Mode, MODE_PROMPTS, Settings } from '../../shared/types';
+import { retryDelay, waitForRetry } from '../services/retry';
 
 const LANGUAGE_NAMES: Record<string, string> = {
   fr: 'French', en: 'English', es: 'Spanish', de: 'German',
@@ -104,6 +105,8 @@ export async function postProcess(
       out = await callOllama(text, prompt, settings, signal);
     } else if (provider === 'anthropic') {
       out = await callAnthropic(text, prompt, settings, signal);
+    } else {
+      throw new Error(`Unsupported LLM provider: ${provider}`);
     }
     console.log(`[llm] postProcess done → ${out.length}ch`);
     return out;
@@ -129,7 +132,7 @@ async function callOpenAICompat(
   }
   const body = JSON.stringify({
     model,
-    temperature: 0.2,
+    temperature: 0,
     messages: [
       { role: 'system', content: system },
       { role: 'user', content: text },
@@ -157,6 +160,7 @@ async function callOpenAICompat(
     });
     if (res.ok) {
       const data = (await res.json()) as any;
+      assertComplete(data?.choices?.[0]?.finish_reason, label);
       const out = data?.choices?.[0]?.message?.content;
       if (typeof out !== 'string' || !out.trim()) {
         console.warn(`[llm:${label}] empty / non-string response:`, JSON.stringify(data).slice(0, 200));
@@ -177,11 +181,9 @@ async function callOpenAICompat(
     }
 
     // Parse optional "try again in <N>s" hint.
-    let wait = backoff[attempt];
-    const hint = errBody.match(/try again in ([0-9.]+)s/i);
-    if (hint) wait = Math.max(wait, Math.ceil(parseFloat(hint[1]) * 1000));
+    const wait = retryDelay(backoff[attempt], res, errBody);
     console.warn(`[llm:${label}] HTTP ${res.status} — retry ${attempt + 1}/${backoff.length} in ${wait}ms`);
-    await new Promise((r) => setTimeout(r, wait));
+    await waitForRetry(wait, signal);
   }
   throw new Error(`${label} failed after retries`);
 }
@@ -193,6 +195,7 @@ async function callOllama(text: string, system: string, settings: Settings, sign
     body: JSON.stringify({
       model: settings.llmModel || 'llama3.2',
       stream: false,
+      options: { temperature: 0 },
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: text },
@@ -203,11 +206,13 @@ async function callOllama(text: string, system: string, settings: Settings, sign
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     console.warn(`[llm:ollama] HTTP ${res.status}: ${body.slice(0, 300)}`);
-    return text;
+    throw new Error(`ollama HTTP ${res.status}`);
   }
   const data = (await res.json()) as any;
-  const out = data?.message?.content?.trim();
-  return out ? stripCodeFences(out) : text;
+  assertComplete(data?.done_reason, 'ollama');
+  const out = data?.message?.content;
+  if (typeof out !== 'string' || !out.trim()) throw new Error('ollama empty response');
+  return stripCodeFences(out.trim());
 }
 
 async function callAnthropic(text: string, system: string, settings: Settings, signal?: AbortSignal): Promise<string> {
@@ -224,7 +229,8 @@ async function callAnthropic(text: string, system: string, settings: Settings, s
     },
     body: JSON.stringify({
       model: settings.llmModel || 'claude-3-5-haiku-latest',
-      max_tokens: 1024,
+      max_tokens: outputTokenBudget(text),
+      temperature: 0,
       system,
       messages: [{ role: 'user', content: text }],
     }),
@@ -233,11 +239,28 @@ async function callAnthropic(text: string, system: string, settings: Settings, s
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     console.warn(`[llm:anthropic] HTTP ${res.status}: ${body.slice(0, 300)}`);
-    return text;
+    throw new Error(`anthropic HTTP ${res.status}`);
   }
   const data = (await res.json()) as any;
-  const out = data?.content?.[0]?.text;
-  return typeof out === 'string' && out.trim() ? stripCodeFences(out.trim()) : text;
+  assertComplete(data?.stop_reason, 'anthropic');
+  const out = Array.isArray(data?.content)
+    ? data.content.filter((part: any) => part?.type === 'text' && typeof part.text === 'string')
+      .map((part: any) => part.text).join('')
+    : '';
+  if (!out.trim()) throw new Error('anthropic empty response');
+  return stripCodeFences(out.trim());
+}
+
+// A fixed 512-token limit silently cut long dictations and CJK translations.
+// Budget for expansion, with a bound; exhaustion is an error, never success.
+function outputTokenBudget(text: string): number {
+  return Math.min(8192, Math.max(512, text.length * 2 + 256));
+}
+
+function assertComplete(reason: unknown, label: string): void {
+  if (reason === 'length' || reason === 'max_tokens' || reason === 'content_filter') {
+    throw new Error(`${label} incomplete response (${reason})`);
+  }
 }
 
 /**
@@ -285,7 +308,8 @@ function translateBackend(settings: Settings): { url: string; apiKey: string; mo
   }
   return {
     url: 'https://api.groq.com/openai/v1/chat/completions',
-    apiKey: settings.groqApiKey || settings.llmApiKey,
+    // Never send another provider's credential to Groq.
+    apiKey: settings.groqApiKey || ((settings.llmProvider || 'groq') === 'groq' ? settings.llmApiKey : ''),
     model: settings.translateModel || 'llama-3.1-8b-instant',
   };
 }
@@ -341,9 +365,7 @@ export async function translateText(
       body: JSON.stringify({
         model,
         temperature: 0,
-        // Cap the output so a runaway model can't block the pipeline.
-        // 512 tokens is ~2000 characters of translated text — plenty.
-        max_tokens: 512,
+        max_tokens: outputTokenBudget(text),
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: text },
@@ -361,6 +383,7 @@ export async function translateText(
       return text;
     }
     const data = (await res.json()) as any;
+    assertComplete(data?.choices?.[0]?.finish_reason, 'translate');
     const out = data?.choices?.[0]?.message?.content;
     if (typeof out === 'string' && out.trim()) return out.trim();
     onFail?.();
@@ -385,8 +408,9 @@ export async function translateText(
  *   - We parse SSE inline instead of pulling a dependency; the Groq
  *     server emits well-formed `data: {...}\n\n` blocks.
  *
- * If streaming fails for any reason we fall back to the one-shot path
- * so the interpreter never breaks just because the stream hiccuped.
+ * HTTP failures before any output can use the one-shot fallback. Once text
+ * has been emitted, interrupted/incomplete streams must surface an error:
+ * replaying from the beginning could duplicate sentences already spoken.
  */
 /**
  * Open a TLS session to api.groq.com in the background so the next
@@ -399,9 +423,20 @@ export function prewarmGroq(apiKey: string): void {
   if (!apiKey) return;
   // GET /models is cheap (no inference), idempotent, and uses the
   // same origin as both /audio/transcriptions and /chat/completions.
-  fetch('https://api.groq.com/openai/v1/models', {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${apiKey}`, Connection: 'keep-alive' },
+  prewarm('https://api.groq.com/openai/v1/models', { Authorization: `Bearer ${apiKey}` });
+}
+
+const warmRequests = new Map<string, { credential: string; until: number }>();
+function prewarm(url: string, headers: Record<string, string> = {}): void {
+  const credential = headers.Authorization || headers['x-api-key'] || '';
+  const previous = warmRequests.get(url);
+  if (previous && previous.credential === credential && previous.until > Date.now()) return;
+  // Calls from record-start and transcribe share this short window. A stuck
+  // warm-up cannot accumulate sockets or survive indefinitely in background.
+  warmRequests.set(url, { credential, until: Date.now() + 15_000 });
+  fetch(url, {
+    method: 'GET', headers: { ...headers, Connection: 'keep-alive' },
+    signal: AbortSignal.timeout(5000),
   }).then((r) => r.arrayBuffer()).catch(() => { /* best-effort */ });
 }
 
@@ -421,26 +456,19 @@ export function prewarmLlm(settings: Settings): void {
     return;
   }
   if (provider === 'ollama') {
-    fetch('http://localhost:11434/api/tags', { method: 'GET' })
-      .then((r) => r.arrayBuffer()).catch(() => { /* best-effort */ });
+    prewarm('http://localhost:11434/api/tags');
     return;
   }
   const key = settings.llmApiKey;
   if (!key) return;
   if (provider === 'cerebras') {
-    fetch('https://api.cerebras.ai/v1/models', {
-      method: 'GET', headers: { Authorization: `Bearer ${key}`, Connection: 'keep-alive' },
-    }).then((r) => r.arrayBuffer()).catch(() => { /* best-effort */ });
+    prewarm('https://api.cerebras.ai/v1/models', { Authorization: `Bearer ${key}` });
   } else if (provider === 'openai') {
-    fetch('https://api.openai.com/v1/models', {
-      method: 'GET', headers: { Authorization: `Bearer ${key}`, Connection: 'keep-alive' },
-    }).then((r) => r.arrayBuffer()).catch(() => { /* best-effort */ });
+    prewarm('https://api.openai.com/v1/models', { Authorization: `Bearer ${key}` });
   } else if (provider === 'anthropic') {
     // Anthropic has no public GET; a HEAD to the messages origin still opens
     // the TLS session (401 is fine — we only want the pooled socket).
-    fetch('https://api.anthropic.com/v1/models', {
-      method: 'GET', headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', Connection: 'keep-alive' },
-    }).then((r) => r.arrayBuffer()).catch(() => { /* best-effort */ });
+    prewarm('https://api.anthropic.com/v1/models', { 'x-api-key': key, 'anthropic-version': '2023-06-01' });
   }
 }
 
@@ -459,7 +487,7 @@ export async function* streamTranslate(
   const targetName = LANGUAGE_NAMES[targetCode.toLowerCase()] || targetCode;
   const system = `Translate to ${targetName}. Reply with ONLY the translation, no quotes, no notes.`;
   const { url, apiKey, model } = translateBackend(settings);
-  if (!apiKey) { yield text; return; }
+  if (!apiKey) throw new Error('No translation API key configured');
 
   const res = await fetch(url, {
     method: 'POST',
@@ -472,7 +500,7 @@ export async function* streamTranslate(
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 512,
+      max_tokens: outputTokenBudget(text),
       stream: true,
       stream_options: { include_usage: false },
       messages: [
@@ -486,7 +514,9 @@ export async function* streamTranslate(
   if (!res.ok || !res.body) {
     const body = res.ok ? '(no body)' : await res.text().catch(() => '');
     console.warn(`[translate:stream] ${res.status}: ${body.slice(0, 200)} — falling back to full translate`);
-    const out = await translateText(text, targetCode, settings, sourceCode, undefined, signal);
+    let failed = false;
+    const out = await translateText(text, targetCode, settings, sourceCode, () => { failed = true; }, signal);
+    if (failed) throw new Error('Translation failed');
     yield out;
     return;
   }
@@ -494,33 +524,45 @@ export async function* streamTranslate(
   const reader = (res.body as ReadableStream<Uint8Array>).getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  let completed = false;
+  let doneMarker = false;
+  function* parseEvent(raw: string): Generator<string> {
+    const payload = raw.split(/\r\n|\n|\r/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart()).join('\n').trim();
+    if (!payload) return;
+    if (payload === '[DONE]') { completed = true; doneMarker = true; return; }
+    // Missing/malformed events cannot be silently dropped: that loses words.
+    const obj = JSON.parse(payload);
+    if (obj?.error) throw new Error('Translation stream returned an error');
+    const choice = obj?.choices?.[0];
+    assertComplete(choice?.finish_reason, 'translate:stream');
+    if (choice?.finish_reason === 'stop') completed = true;
+    const delta = choice?.delta?.content;
+    if (typeof delta === 'string' && delta.length > 0) yield delta;
+  }
   try {
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      // SSE events are separated by `\n\n`. Process all complete ones.
-      let sep: number;
-      while ((sep = buffer.indexOf('\n\n')) >= 0) {
-        const raw = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        // Each event has one or more `data: ...` lines.
-        for (const line of raw.split('\n')) {
-          const m = line.trim();
-          if (!m.startsWith('data:')) continue;
-          const payload = m.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-          try {
-            const obj = JSON.parse(payload);
-            const delta = obj?.choices?.[0]?.delta?.content;
-            if (typeof delta === 'string' && delta.length > 0) yield delta;
-          } catch {
-            // Malformed SSE line — skip silently (Groq rarely does this).
-          }
-        }
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      // Accept both standard LF and Windows/proxy CRLF, including separators
+      // and multi-byte characters split across network chunks.
+      let separator: RegExpExecArray | null;
+      while ((separator = /\r\n\r\n|\n\n|\r\r/.exec(buffer))) {
+        const raw = buffer.slice(0, separator.index);
+        buffer = buffer.slice(separator.index + separator[0].length);
+        yield* parseEvent(raw);
+        if (doneMarker) return;
       }
+      if (!done) continue;
+      if (buffer.trim()) yield* parseEvent(buffer);
+      if (!completed) throw new Error('Translation stream ended before completion');
+      return;
     }
   } finally {
+    // Closing/abandoning the generator must also stop the HTTP body, not just
+    // release a reader while the provider continues generating in background.
+    try { await reader.cancel(); } catch { /* already closed / aborted */ }
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "parlys",
-  "version": "1.10.6",
+  "version": "1.10.7",
   "description": "Intelligent voice-to-text dictation app with LLM post-processing",
   "author": {
     "name": "Parlys",
@@ -16,6 +16,11 @@
     "build:main": "tsc -p tsconfig.main.json",
     "build:renderer": "npm run typecheck:renderer && vite build",
     "typecheck:renderer": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build:main && node --test --test-concurrency=1 scripts/test-window-runtime.cjs scripts/test-updater.cjs scripts/test-runtime-update.cjs scripts/test-ipc-reliability.js scripts/test-interpreter-queue.js scripts/test-transcription-fidelity.js scripts/test-text-cleanup.js scripts/test-speech-gate.js scripts/test-hallucination-filter.js scripts/test-hallucination-filter-v2.js scripts/test-audio-lifecycle.js scripts/test-wav-chunks.js scripts/test-injection-reliability.js",
+    "test:runtime": "node scripts/smoke-electron-runtime.cjs",
+    "test:capture": "node scripts/test-electron-capture.cjs",
+    "runtime:prepare": "node scripts/update-runtime.cjs --prepare",
+    "runtime:apply": "node scripts/update-runtime.cjs --apply",
     "smoke:settings": "node scripts/smoke-settings.js",
     "smoke:loop": "node scripts/loop-smoke.js",
     "start": "electron dist/main/index.js",
@@ -41,13 +46,13 @@
     "@types/ws": "^8.5.13",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.0",
-    "electron": "^33.4.11",
-    "electron-builder": "^25.1.8",
+    "electron": "43.8.3",
+    "electron-builder": "26.15.3",
     "lucide-react": "^0.460.0",
     "png-to-ico": "^3.0.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "sharp": "^0.34.5",
+    "sharp": "0.35.5",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.0",
@@ -170,13 +175,15 @@
       "maintainer": "parlys@users.noreply.github.com",
       "vendor": "Parlys",
       "desktop": {
-        "Name": "Parlys",
-        "Comment": "Voice dictation with LLM post-processing",
-        "GenericName": "Voice Dictation",
-        "Categories": "Utility;AudioVideo;Audio",
-        "Keywords": "voice;dictation;speech;transcription;whisper;groq",
-        "StartupNotify": "true",
-        "StartupWMClass": "Parlys"
+        "entry": {
+          "Name": "Parlys",
+          "Comment": "Voice dictation with LLM post-processing",
+          "GenericName": "Voice Dictation",
+          "Categories": "Utility;AudioVideo;Audio",
+          "Keywords": "voice;dictation;speech;transcription;whisper;groq",
+          "StartupNotify": "true",
+          "StartupWMClass": "Parlys"
+        }
       }
     },
     "appImage": {

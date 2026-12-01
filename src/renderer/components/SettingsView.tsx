@@ -385,10 +385,28 @@ export function SettingsView() {
         />
         <ToggleRow
           label="Injection automatique"
-          desc="Coller automatiquement dans l'application active (Ctrl+V)."
+          desc="Insérer automatiquement la transcription dans l'application active."
           value={settings.autoInject}
           onChange={(v) => save({ autoInject: v })}
         />
+        <div>
+          <label className="label mb-2 block" htmlFor="inject-mode">Méthode d'insertion</label>
+          <select
+            id="inject-mode"
+            className="select"
+            value={settings.injectMode}
+            onChange={(e) => save({ injectMode: e.target.value as Settings['injectMode'] })}
+            aria-describedby="inject-mode-help"
+          >
+            <option value="paste">Collage Ctrl+V (recommandé)</option>
+            <option value="type">Saisie clavier (compatibilité terminaux)</option>
+          </select>
+          <p id="inject-mode-help" className="text-[11px] text-white/40 mt-2">
+            {settings.injectMode === 'type'
+              ? 'Envoie le texte caractère par caractère. À utiliser uniquement si votre terminal ne prend pas en charge le collage.'
+              : 'Colle le texte entier en une seule opération, y compris les longues dictées et les paragraphes.'}
+          </p>
+        </div>
       </section>
 
       {/* LLM */}

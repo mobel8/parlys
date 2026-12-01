@@ -486,6 +486,8 @@ export interface TranscribeCommitRequest {
 }
 
 export interface TranscribeResponse {
+  /** Injection was attempted but failed; never automatically retry partial text. */
+  injectionFailed?: boolean;
   ok: boolean;
   rawText: string;
   finalText: string;
@@ -528,6 +530,8 @@ export interface InterpretRequest {
   sourceLang?: string;
   /** Target language (ISO 639-1). */
   targetLang: string;
+  /** Continuous capture: queue this phrase instead of superseding earlier speech. */
+  continuous?: boolean;
 }
 
 export interface InterpretResponse {
@@ -682,3 +686,6 @@ export interface UpdaterState {
   /** Human-readable error when `phase === 'error'`. */
   error?: string;
 }
+/** Maximum decoded size accepted by the dictation IPC. */
+export const MAX_DICTATION_WAV_BYTES = 192 * 1024 * 1024;
+

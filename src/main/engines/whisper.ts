@@ -3,6 +3,8 @@
 // Whisper-large-v3-turbo is near real-time (~200-400ms for a few seconds of audio).
 
 import { Settings } from '../../shared/types';
+import { retryDelay, waitForRetry } from '../services/retry';
+import { ownedWav, speechMetaWithin, splitLongWav, WavChunk } from '../services/wav-chunks';
 
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/audio/transcriptions';
 
@@ -41,6 +43,7 @@ export interface WhisperResult {
   text: string;
   language?: string;
 }
+interface ClipResult extends WhisperResult { words?: VerboseWord[]; }
 
 /**
  * One segment of a Groq verbose_json response. Mirrors the OpenAI
@@ -185,6 +188,8 @@ function overlapsClientSpeech(
 }
 
 export interface TranscribeOptions {
+  /** Deadline per upload including retries, not for the full long dictation. */
+  timeoutMs?: number;
   /** External cancellation / per-call deadline. */
   signal?: AbortSignal;
   /**
@@ -201,6 +206,35 @@ export interface TranscribeOptions {
   maxRetries?: number;
 }
 
+// After the first 429, both workers share the provider's cooldown.
+// Reserve slots in arrival order so retries cannot starve behind new work.
+class UploadPacer {
+  private nextAt = 0;
+  private spacingMs = 0;
+  private turn: Promise<void> = Promise.resolve();
+
+  rateLimited(waitMs: number) {
+    this.nextAt = Math.max(this.nextAt, Date.now() + waitMs);
+    this.spacingMs = Math.max(this.spacingMs, Math.min(waitMs, 3000));
+  }
+
+  async wait(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!this.spacingMs) return;
+    const previous = this.turn;
+    let release!: () => void;
+    this.turn = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await previous;
+      while (this.nextAt > Date.now()) await waitForRetry(this.nextAt - Date.now(), signal);
+      signal?.throwIfAborted();
+      this.nextAt = Date.now() + this.spacingMs;
+    } finally { release(); }
+  }
+}
+
+type ClipOptions = Omit<TranscribeOptions, 'signal'> & { pacer?: UploadPacer };
+
 export async function transcribeWithGroq(
   audio: Buffer,
   mimeType: string,
@@ -213,16 +247,156 @@ export async function transcribeWithGroq(
       'Clé API Groq manquante. Ouvrez Paramètres et collez votre clé (gsk_...).',
     );
   }
+  signal?.throwIfAborted();
+
+  const chunks = splitLongWav(audio, opts?.speechMeta);
+  if (chunks) {
+    const pacer = new UploadPacer();
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(signal?.reason);
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+    const results: ClipResult[] = new Array(chunks.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < chunks.length) {
+        controller.signal.throwIfAborted();
+        const index = next++;
+        const chunk = chunks[index];
+        // Call the single-clip implementation: an unusually long unbroken
+        // phrase must not recursively partition or create more workers.
+        results[index] = await transcribeClipWithGroq(chunk.audio, 'audio/wav', settings,
+          controller.signal, { ...opts, speechMeta: chunk.speechMeta, pacer });
+      }
+    };
+    try {
+      await Promise.all([worker(), worker()]);
+      const languages = results.map((r) => r.language).filter((lang): lang is string => !!lang);
+      const language = languages.sort((a, b) => languages.filter((l) => l === b).length - languages.filter((l) => l === a).length)[0];
+      const parts: string[] = [];
+      // A quiet cut is independent. Only re-decode an overlapping run
+      // when its word timings cannot establish a reliable shared seam.
+      for (let start = 0; start < chunks.length;) {
+        let end = start + 1;
+        while (end < chunks.length && chunks[end].startMs < chunks[end - 1].endMs) end++;
+        const merged = end === start + 1 ? results[start].text :
+          mergeChunkTranscripts(results.slice(start, end), chunks.slice(start, end), opts?.speechMeta);
+        if (merged !== null) {
+          parts.push(merged);
+        } else {
+          // Decode disjoint pairs so a disputed boundary is heard in
+          // context, without guessing which transcript words to discard.
+          // Two cores stay below 54 s / 21 MB at all supported rates.
+          for (let i = start; i < end; i += 2) {
+            const pair = chunks.slice(i, Math.min(i + 2, end));
+            const first = pair[0], last = pair[pair.length - 1];
+            const startMs = first.startMs + (first.ownership?.startMs ?? 0);
+            const endMs = last.ownership ? last.startMs + last.ownership.endMs : last.endMs;
+            const recovered = await transcribeClipWithGroq(ownedWav(pair), 'audio/wav', settings,
+              controller.signal, { ...opts, speechMeta: speechMetaWithin(opts?.speechMeta, startMs, endMs), pacer });
+            parts.push(recovered.text);
+          }
+        }
+        start = end;
+      }
+      return { text: parts.filter(Boolean).join(' '), language };
+    } catch (error) {
+      // No partial dictation escapes, and failed/cancelled uploads stop siblings.
+      controller.abort(error);
+      throw error;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+  return transcribeClipWithGroq(audio, mimeType, settings, signal, opts);
+}
+
+/** Reconcile shared spoken words, rather than trusting two drifting clocks. */
+function mergeChunkTranscripts(results: ClipResult[], chunks: WavChunk[], speechMeta?: ClientSpeechMeta): string | null {
+  const starts = results.map(() => 0);
+  const ends = results.map((r) => r.text.length);
+  const lex = (text: string) => (text.match(/[\p{L}\p{N}]/gu) || []).join('').toLowerCase();
+  const tokens = results.map((result, index) => {
+    const words = result.words || [];
+    const aligned = words.map((w) => lex(w.word || '')).join('') === lex(result.text);
+    let position = 0, wordIndex = 0, wordEnd = words.length ? lex(words[0].word || '').length : 0;
+    return [...result.text.matchAll(/[\p{L}\p{N}]+/gu)].map((match) => {
+      while (wordIndex < words.length - 1 && position >= wordEnd) wordEnd += lex(words[++wordIndex].word || '').length;
+      const word = words[wordIndex];
+      const time = aligned && typeof word?.start === 'number' && typeof word?.end === 'number'
+        ? chunks[index].startMs + (word.start + word.end) * 500 : undefined;
+      position += match[0].toLowerCase().length;
+      return { text: match[0].toLowerCase(), index: match.index!, time };
+    });
+  });
+  for (let i = 1; i < chunks.length; i++) {
+    if (chunks[i].startMs >= chunks[i - 1].endMs) continue;
+    const left = tokens[i - 1], right = tokens[i];
+    const overlapStart = chunks[i].startMs, overlapEnd = chunks[i - 1].endMs;
+    // A noisy but unvoiced pause need not share any words. Client speech
+    // intervals can prove this; absence of provider words alone cannot.
+    if (speechMeta?.intervalsMs.length && !speechMeta.intervalsMs.some(([s, e]) =>
+      s < overlapEnd + 450 && e > overlapStart - 450)) continue;
+    const inOverlap = (time: number | undefined) => time === undefined || (time >= overlapStart - 1000 && time <= overlapEnd + 1000);
+    let best: { a: number; b: number; length: number; drift: number } | undefined;
+    for (let a = Math.max(0, left.length - 40); a < left.length; a++) {
+      if (left[a].index < starts[i - 1] || !inOverlap(left[a].time)) continue;
+      for (let b = 0; b < Math.min(40, right.length); b++) {
+        if (!inOverlap(right[b].time) || left[a].time === undefined || right[b].time === undefined) continue;
+        const drift = left[a].time !== undefined && right[b].time !== undefined ? Math.abs(left[a].time! - right[b].time!) : 0;
+        if (drift > 1500) continue;
+        let length = 0;
+        while (a + length < left.length && b + length < right.length
+          && left[a + length].text === right[b + length].text) length++;
+        const reliable = length >= 2 || (length === 1 && /^\d+$/.test(left[a].text)
+          && left[a].time !== undefined && right[b].time !== undefined && drift < 1000);
+        // A longer repeated refrain must not win by matching a different
+        // occurrence: acoustic time agreement outweighs a few extra tokens.
+        if (reliable && (!best || length / (1 + drift / 100) > best.length / (1 + best.drift / 100))) best = { a, b, length, drift };
+      }
+    }
+    if (!best) return null;
+    const seam = Math.floor(best.length / 2);
+    ends[i - 1] = left[best.a + seam].index;
+    starts[i] = right[best.b + seam].index;
+  }
+  return results.map((result, i) => result.text.slice(starts[i], ends[i]).trim()).filter(Boolean).join(' ');
+}
+
+async function transcribeClipWithGroq(
+  audio: Buffer,
+  mimeType: string,
+  settings: Settings,
+  signal?: AbortSignal,
+  opts?: ClipOptions,
+): Promise<ClipResult> {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal?.reason);
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error('Transcription trop lente : le service ne répond pas. Réessayez.')), opts?.timeoutMs ?? 60_000);
+  try {
+    return await transcribeClipRequestWithGroq(audio, mimeType, settings, controller.signal, opts);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+async function transcribeClipRequestWithGroq(
+  audio: Buffer,
+  mimeType: string,
+  settings: Settings,
+  signal?: AbortSignal,
+  opts?: ClipOptions,
+): Promise<ClipResult> {
 
   // Infer a filename extension from the mime type. Groq rejects unknown names.
   const ext = mimeToExt(mimeType);
   const filename = `audio.${ext}`;
 
-  // Resolve the vocabulary-biasing prompt ONCE — it's both sent to Groq
-  // (buildForm below) and handed to applySegmentFilter so a segment that
-  // merely ECHOES the prompt back (a documented Whisper failure mode on
-  // silence/short clips: the model "continues" the prompt instead of
-  // transcribing) can be dropped.
+  // Resolve vocabulary/style biasing once per clip. Matching this text is
+  // never grounds to delete speech: custom vocabulary is meant to be spoken.
   const promptLangOuter = (settings.language || '').toLowerCase();
   const customPromptOuter = (settings as any).sttPrompt as string | undefined;
   const activePrompt = customPromptOuter && customPromptOuter.trim()
@@ -259,8 +433,7 @@ export async function transcribeWithGroq(
       form.append('language', settings.language);
     }
     // Vocabulary biasing — see DEFAULT_PROMPTS above for the why. Resolved
-    // once as `activePrompt` (outer scope) so the segment filter can also
-    // detect prompt ECHOES in the response.
+    // once as `activePrompt` (outer scope).
     if (activePrompt) form.append('prompt', activePrompt);
     return form;
   };
@@ -281,38 +454,45 @@ export async function transcribeWithGroq(
     ? backoffAll.slice(0, Math.max(0, opts.maxRetries))
     : backoffAll;
   for (let attempt = 0; attempt <= backoff.length; attempt++) {
-    const res = await fetch(GROQ_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${settings.groqApiKey}`,
-        // Keep the TLS socket pooled so the next call (translate, LLM,
-        // a second dictation in quick succession) reuses it. Saves the
-        // 40-100 ms TCP+TLS handshake on every cold call.
-        Connection: 'keep-alive',
-      },
-      body: buildForm() as any,
-      // Per-call deadline / external cancellation. undefined → no signal,
-      // i.e. byte-for-byte the historical behaviour. An aborted fetch
-      // rejects (AbortError/TimeoutError) and propagates to the caller.
-      signal,
-    });
+    await opts?.pacer?.wait(signal);
+    signal?.throwIfAborted();
+    let res: Response;
+    let body: string;
+    try {
+      res = await fetch(GROQ_ENDPOINT, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${settings.groqApiKey}`, Connection: 'keep-alive' },
+        body: buildForm(),
+        signal,
+      });
+      body = await res.text();
+    } catch (error) {
+      signal?.throwIfAborted();
+      // Fetch reports transport failures as TypeError, including a socket
+      // closing while reading a nominally successful response.
+      if (!(error instanceof TypeError) || attempt === backoff.length) throw error;
+      await waitForRetry(backoff[attempt], signal);
+      continue;
+    }
 
     if (res.ok) {
-      const data = (await res.json()) as {
+      const data = JSON.parse(body) as {
         text?: string;
         language?: string;
         segments?: VerboseSegment[];
         words?: VerboseWord[];
       };
+      if (typeof data?.text !== 'string' && !data?.segments?.some(seg => typeof seg?.text === 'string')) {
+        throw new Error('Réponse de transcription incomplète. Réessayez.');
+      }
       const cleanText = applySegmentFilter(data, opts?.speechMeta, activePrompt);
       // Normalise Whisper's language to an ISO-639-1 code at the source.
       // Groq returns the full name ("french", "english"), which then leaked
       // into history badges ("FRENCH"), CSV/MD exports, and byLanguage stats.
       // Storing the code keeps every downstream consumer consistent.
-      return { text: cleanText, language: normalizeLangToISO(data.language) };
+      return { text: cleanText, language: normalizeLangToISO(data.language), words: data.words };
     }
 
-    const body = await res.text().catch(() => '');
     // If the request was aborted (per-call timeout fired, or a newer utterance
     // superseded this one), stop retrying and surface the abort immediately —
     // retrying an aborted request would just burn the whole deadline again.
@@ -328,24 +508,13 @@ export async function transcribeWithGroq(
       throw new Error(friendlyGroqError(res.status, res.statusText));
     }
 
-    let wait = backoff[attempt];
-    const hint = body.match(/try again in ([0-9.]+)s/i);
-    if (hint) wait = Math.max(wait, Math.ceil(parseFloat(hint[1]) * 1000));
+    const wait = retryDelay(backoff[attempt], res, body);
+    if (res.status === 429) opts?.pacer?.rateLimited(wait);
     console.warn(`[whisper] Groq ${res.status} — retry ${attempt + 1}/${backoff.length} in ${wait}ms`);
     // Abortable back-off: a supersede/timeout during the sleep rejects
     // immediately instead of burning the remaining wait before the next
     // fetch observes the aborted signal.
-    await new Promise<void>((resolve, reject) => {
-      // Aborted in the tiny window since the check above? Reject now — an
-      // 'abort' listener attached to an already-fired signal never runs, which
-      // would otherwise burn the full back-off before the next fetch sees it.
-      if (signal?.aborted) { reject((signal as any).reason ?? new Error('aborted')); return; }
-      const t = setTimeout(resolve, wait);
-      signal?.addEventListener('abort', () => {
-        clearTimeout(t);
-        reject((signal as any).reason ?? new Error('aborted'));
-      }, { once: true });
-    });
+    await waitForRetry(wait, signal);
   }
   // Unreachable (the loop either returns or throws), but satisfies the type checker.
   throw new Error('Groq transcription failed after retries');
@@ -431,7 +600,7 @@ export function applySegmentFilter(
     words?: VerboseWord[];
   },
   meta?: ClientSpeechMeta,
-  promptText?: string,
+  _promptText?: string,
 ): string {
   const fallback = (data.text || '').trim();
   if (!Array.isArray(data.segments) || data.segments.length === 0) {
@@ -446,12 +615,8 @@ export function applySegmentFilter(
     ? meta!.intervalsMs.reduce((a, [s, e]) => a + Math.max(0, e - s), 0)
     : Number.POSITIVE_INFINITY;
   const strictNoSpeech = hasMeta && clientSpeechMs < SHORT_SPEECH_MS;
-  const normPrompt = normalizeForEchoCompare(promptText || '');
   const kept: VerboseSegment[] = [];
   let droppedCount = 0;
-  // Run-length tracker for the cross-segment loop collapse.
-  let runNorm = '';
-  let runCount = 0;
   const drop = (seg: VerboseSegment, why: string) => {
     droppedCount += 1;
     console.log(
@@ -459,23 +624,14 @@ export function applySegmentFilter(
       `t=[${seg.start?.toFixed(2) ?? '?'}-${seg.end?.toFixed(2) ?? '?'}s] ` +
       `no_speech=${seg.no_speech_prob?.toFixed(3) ?? '?'} ` +
       `logprob=${seg.avg_logprob?.toFixed(3) ?? '?'} ` +
-      `cr=${seg.compression_ratio?.toFixed(2) ?? '?'} ` +
-      `→ "${(seg.text || '').slice(0, 60).trim()}"`,
+      `cr=${seg.compression_ratio?.toFixed(2) ?? '?'}`,
     );
   };
   for (const seg of data.segments) {
     if (!seg || typeof seg.text !== 'string') continue;
     if (isLowConfidence(seg)) { drop(seg, 'low-confidence'); continue; }
-    // PROMPT ECHO — on silence/short clips Whisper sometimes "continues"
-    // the biasing prompt instead of transcribing, verbatim or nearly.
-    // A ≥12-char normalized segment contained in the normalized prompt is
-    // an echo, not dictation.
-    if (normPrompt.length >= 12) {
-      const normSeg = normalizeForEchoCompare(seg.text);
-      if (normSeg.length >= 12 && normPrompt.includes(normSeg)) {
-        drop(seg, 'prompt-echo'); continue;
-      }
-    }
+    // Prompt overlap and repetition alone are not evidence of hallucination:
+    // vocabulary supplied to Whisper is precisely what the user may dictate.
     if (strictNoSpeech && typeof seg.no_speech_prob === 'number'
       && seg.no_speech_prob > NO_SPEECH_PROB_STRICT) {
       drop(seg, `no-speech-strict (client speech ${Math.round(clientSpeechMs)}ms)`); continue;
@@ -488,35 +644,12 @@ export function applySegmentFilter(
         drop(seg, 'inside-client-silence'); continue;
       }
     }
-    // LOOP REPEAT — Whisper's classic stuck-decoder failure repeats the
-    // same short segment over and over ("Merci." ×7). compression_ratio
-    // only sees WITHIN-segment loops; this collapses ACROSS segments.
-    // Run-length rule: a legitimate double ("Oui. Oui.") is untouched, but
-    // the moment a 3rd consecutive identical (normalized, ≤60 chars)
-    // segment shows up the run is a stuck loop — the already-kept 2nd copy
-    // is retracted and every further copy is dropped, leaving exactly ONE.
-    const normSegText = normalizeForEchoCompare(seg.text);
-    if (normSegText && normSegText.length <= 60 && normSegText === runNorm) {
-      runCount++;
-    } else {
-      runNorm = normSegText;
-      runCount = 1;
-    }
-    if (runCount >= 3) {
-      if (runCount === 3 && kept.length > 0) {
-        const retracted = kept.pop() as VerboseSegment;
-        droppedCount += 1;
-        console.log(`[whisper] retracted earlier loop copy → "${(retracted.text || '').slice(0, 40).trim()}"`);
-      }
-      drop(seg, 'loop-repeat'); continue;
-    }
     kept.push(seg);
   }
   if (kept.length === 0) {
     if (droppedCount > 0) {
       console.warn(
-        `[whisper] every segment (${droppedCount}) was dropped → returning EMPTY ` +
-        `(discarded: "${fallback.slice(0, 60)}")`,
+        `[whisper] every segment (${droppedCount}) was dropped → returning EMPTY`,
       );
       return '';
     }
@@ -524,8 +657,11 @@ export function applySegmentFilter(
     // treat like a segment-less response.
     return fallback;
   }
-  // Joining then collapsing whitespace matches Whisper's own segment concat.
-  let text = kept.map((s) => s.text as string).join('').replace(/\s+/g, ' ').trim();
+  // The response text retains the provider's punctuation and word boundaries.
+  // Some providers omit leading spaces in segments ("Bonjour" + "Paul").
+  let text = droppedCount === 0 && fallback
+    ? fallback
+    : kept.map((s) => s.text!.trim()).join(' ').trim();
 
   // TAIL-WORD rule — only with client geometry AND word timestamps.
   if (hasMeta && Array.isArray(data.words) && data.words.length > 0 && text) {
@@ -577,7 +713,13 @@ function cutTailWords(
   }
   if (trailing === 0) return text;
 
-  const tokens = text.split(/\s+/).filter(Boolean);
+  // Whisper words are NOT whitespace tokens: "l'" + "équipe" can be one
+  // visible word, and Chinese/Japanese have no spaces. Align the actual
+  // lexical characters before cutting; if the provider's words and text
+  // disagree, do not guess which user content to delete.
+  const lexical = (s: string) => (s.match(/[\p{L}\p{N}]/gu) || []).join('').toLowerCase();
+  const wordText = keptWords.map((w) => typeof w.word === 'string' ? lexical(w.word) : '');
+  if (wordText.some((w) => !w) || wordText.join('') !== lexical(text)) return text;
   // Safety bounds for the SOFT band only: a GLOBAL timestamp drift (rare,
   // odd audio) must never shred a real dictation — cutting half the tokens
   // means Whisper's timeline and the client's fundamentally disagree.
@@ -588,45 +730,38 @@ function cutTailWords(
   // many of them there are. (Before this, a >MAX_TAIL_WORDS_CUT fabricated
   // tail tripped the guard and was kept WHOLE — the bigger the
   // hallucination, the safer it was.)
-  const guardTripped = trailing >= tokens.length || trailing > MAX_TAIL_WORDS_CUT || trailing * 2 >= tokens.length;
+  const guardTripped = trailing >= keptWords.length || trailing > MAX_TAIL_WORDS_CUT || trailing * 2 >= keptWords.length;
   let toCut = trailing;
   if (guardTripped) {
-    if (trailingHard > 0 && trailingHard < tokens.length) {
+    if (trailingHard > 0 && trailingHard < keptWords.length) {
       toCut = trailingHard;
       console.warn(
-        `[whisper] tailcut guard tripped (${trailing}/${tokens.length} tokens) — ` +
+        `[whisper] tailcut guard tripped (${trailing}/${keptWords.length} words) — ` +
         `hard-cutting only the ${trailingHard} word(s) beyond speechEnd+${HARD_TAIL_MS}ms (impossible audio)`,
       );
     } else {
       console.warn(
         `[whisper] tailcut SKIPPED (guard): ${trailing} trailing word(s) beyond ` +
-        `speechEnd+${WORD_TAIL_SLOP_MS}ms of ${tokens.length} tokens`,
+        `speechEnd+${WORD_TAIL_SLOP_MS}ms of ${keptWords.length} words`,
       );
       return text;
     }
   }
-  const cut = tokens.slice(tokens.length - toCut).join(' ');
-  const keptText = tokens.slice(0, tokens.length - toCut).join(' ')
+  const suffixLength = wordText.slice(wordText.length - toCut).join('').length;
+  const characters = [...text.matchAll(/[\p{L}\p{N}]/gu)];
+  let remaining = suffixLength;
+  let cutAt = text.length;
+  for (let i = characters.length - 1; i >= 0 && remaining > 0; i--) {
+    remaining -= characters[i][0].toLowerCase().length;
+    cutAt = characters[i].index!;
+  }
+  const keptText = text.slice(0, cutAt)
     .replace(/[\s,;:]+$/, '');
   console.log(
     `[whisper] tailcut dropped ${toCut} trailing word(s) starting after ` +
-    `speechEnd+${toCut === trailing ? WORD_TAIL_SLOP_MS : HARD_TAIL_MS}ms (client endMs=${meta.endMs}) → cut "${cut.slice(0, 60)}"`,
+    `speechEnd+${toCut === trailing ? WORD_TAIL_SLOP_MS : HARD_TAIL_MS}ms (client endMs=${meta.endMs})`,
   );
   return keptText;
-}
-
-/**
- * Normalization for the prompt-echo / loop-repeat comparisons: lowercase,
- * strip diacritics, collapse everything non-alphanumeric. "Voici une
- * dictée en français…" and "voici une dictee en francais" compare equal.
- */
-function normalizeForEchoCompare(s: string): string {
-  return (s || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
 }
 
 function mimeToExt(mime: string): string {

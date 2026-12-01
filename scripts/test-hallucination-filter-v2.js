@@ -1,12 +1,10 @@
 // Unit tests for the v1.10.1 hallucination hardenings, run against the
 // COMPILED dist/ (the exact bytes the app executes):
-//   - PROMPT-ECHO guard: a segment that merely echoes the biasing prompt
-//     (verbatim or accent/punctuation-normalized) is dropped.
+//   - Prompt vocabulary with confident acoustic evidence is preserved.
 //   - HARD tail cut: words whose timestamps start > speechEnd+1200 ms are
 //     beyond the physical end of the shipped clip and are cut even when
 //     the count guard trips (the old code KEPT big fabricated tails).
-//   - LOOP-REPEAT collapse: ≥3 consecutive identical short segments keep
-//     only the first (cross-segment stuck-decoder loops).
+//   - Repeated words with confident acoustic evidence are preserved.
 //   - STRICT no-speech bar on clips where the client measured almost no
 //     speech (< 600 ms cumulative): no_speech_prob > 0.4 drops.
 //   - Regressions: real dictation shapes survive every new rule.
@@ -38,16 +36,16 @@ const meta = (intervals, endMs) => ({
 
 // ------------------------------------------------ PROMPT ECHO
 check(
-  'prompt echoed verbatim as the only segment → EMPTY',
+  'confident dictated prompt vocabulary is preserved verbatim',
   applySegmentFilter(
     { text: FR_PROMPT, segments: [goodSeg(' ' + FR_PROMPT, 0.0, 2.0)] },
     meta([[0, 800]], 800),
     FR_PROMPT,
   ),
-  '',
+  FR_PROMPT,
 );
 check(
-  'prompt echoed normalized (no accents/punct) → EMPTY',
+  'confident prompt overlap survives without accents/punctuation',
   applySegmentFilter(
     {
       text: 'voici une dictee en francais avec ponctuation majuscules et accents corrects',
@@ -56,16 +54,16 @@ check(
     meta([[0, 800]], 800),
     FR_PROMPT,
   ),
-  '',
+  'voici une dictee en francais avec ponctuation majuscules et accents corrects',
 );
 check(
-  'partial prompt echo (a contained ≥12-char slice) → EMPTY',
+  'confident partial prompt vocabulary is preserved',
   applySegmentFilter(
     { text: 'ponctuation, majuscules et accents corrects.', segments: [goodSeg(' ponctuation, majuscules et accents corrects.', 0.0, 1.4)] },
     meta([[0, 700]], 700),
     FR_PROMPT,
   ),
-  '',
+  'ponctuation, majuscules et accents corrects.',
 );
 check(
   'real dictation UNRELATED to the prompt survives (prompt provided)',
@@ -147,7 +145,7 @@ check(
 
 // ------------------------------------------------ LOOP REPEAT
 check(
-  '5× identical "Merci." segments collapse to one',
+  '5× confident dictated "Merci." segments all survive',
   applySegmentFilter(
     {
       text: ' Merci. Merci. Merci. Merci. Merci.',
@@ -155,7 +153,7 @@ check(
     },
     meta([[0, 2000]], 2000),
   ),
-  'Merci.',
+  'Merci. Merci. Merci. Merci. Merci.',
 );
 check(
   'two identical segments (legit repetition) are NOT collapsed',

@@ -8,12 +8,10 @@
  *    updates AND macOS/Linux in one API. Squirrel.Windows would
  *    require a full installer rewrite.
  *
- * 2. **Auto-download OFF by default**. We check silently at startup
+ * 2. **Background download, explicit install**. We check silently at startup
  *    (after a 15s grace period so we don't steal network bandwidth
- *    during the first-paint) but ONLY notify the user when an update
- *    is found. The user decides whether to download. Post-download,
- *    the user decides whether to "Quit & Install". This is the
- *    Mac App Store / JetBrains norm — never interrupt work.
+ *    during the first-paint), then download an available update in the
+ *    background. The user decides when to "Quit & Install".
  *
  * 3. **GitHub Releases as feed**. Public repo → free, no server to
  *    run. `electron-builder` emits `latest.yml`, `latest-mac.yml`,
@@ -78,7 +76,8 @@ export async function checkForUpdates(): Promise<void> {
     setState({ phase: 'up-to-date', version: app.getVersion() });
     return;
   }
-  if (state.phase === 'checking' || state.phase === 'downloading') {
+  if (state.phase === 'checking' || state.phase === 'available'
+    || state.phase === 'downloading' || state.phase === 'ready') {
     return;
   }
   setState({ phase: 'checking' });
@@ -115,8 +114,7 @@ export function initUpdater() {
     return;
   }
 
-  // We drive the flow manually (download on user consent), so disable
-  // the default auto-download behavior.
+  // Download is started by our update-available handler below.
   autoUpdater.autoDownload = false;
   // Install on app quit is risky — some users kill the app hard. We
   // prefer explicit "Install & restart" buttons.
@@ -130,7 +128,9 @@ export function initUpdater() {
     // Start downloading eagerly — most users click "Install" when the
     // banner appears. Downloading in the background (differential,
     // a few MB) is faster than waiting for a second click.
-    setState({ phase: 'available', version: info?.version });
+    // Mark busy before the first progress event, which can take seconds.
+    // A manual/periodic check must not reset a pending or ready download.
+    setState({ phase: 'downloading', version: info?.version, progress: 0 });
     autoUpdater.downloadUpdate().catch((err) => {
       setState({
         phase: 'error',

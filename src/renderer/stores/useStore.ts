@@ -139,7 +139,8 @@ interface State {
   clearHistory: () => Promise<void>;
 
   recState: RecState;
-  setRecState: (s: RecState) => void;
+  beginRecording: () => boolean;
+  setRecState: (s: RecState, recoveryAvailable?: boolean) => void;
   lastTranscript: string;
   setLastTranscript: (t: string) => void;
   lastLatencyMs: number;
@@ -209,7 +210,19 @@ export const useStore = create<State>()((set, get) => ({
   },
 
   recState: 'idle',
-  setRecState: (s) => set({ recState: s }),
+  beginRecording: () => {
+    if (!window.parlys.beginDictation()) return false;
+    document.documentElement.classList.remove('is-leaving');
+    set({ recState: 'recording' });
+    return true;
+  },
+  setRecState: (s, recoveryAvailable = false) => {
+    const previous = get().recState;
+    set({ recState: s });
+    if ((previous === 'recording' || previous === 'processing') && (s === 'idle' || s === 'error')) {
+      window.parlys.finishDictation(recoveryAvailable);
+    }
+  },
   lastTranscript: '',
   setLastTranscript: (t) => set({ lastTranscript: t }),
   lastLatencyMs: 0,

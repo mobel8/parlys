@@ -55,7 +55,9 @@ export function applyReplacements(text: string, replacements: Replacement[] | un
         : new RegExp(escapeRegex(rule.from), flags);
 
       const target = expandEscapes(rule.to);
-      out = out.replace(pattern, target);
+      // A replacement string interprets $&, $`, $' and $$ as regex tokens.
+      // Dictionary values are literal user text (prices, code, shell snippets).
+      out = out.replace(pattern, () => target);
     } catch (err: any) {
       console.warn(`[replacements] skipping invalid rule "${rule.from}":`, err?.message || err);
     }

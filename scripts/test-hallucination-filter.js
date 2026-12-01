@@ -215,14 +215,14 @@ check(
 
 // ------------------------------------------------ cleanupTranscription
 check(
-  'pure YouTube outro → EMPTY',
+  'dictated video outro is preserved without acoustic evidence',
   cleanupTranscription("Merci d'avoir regardé cette vidéo.", 'fr'),
-  '',
+  "Merci d'avoir regardé cette vidéo.",
 );
 check(
-  'Amara subtitle credit stripped, real sentence kept',
+  'dictated subtitle credit is preserved without acoustic evidence',
   cleanupTranscription("Bonjour tout le monde. Sous-titres réalisés par la communauté d'Amara.org", 'fr'),
-  'Bonjour tout le monde.',
+  "Bonjour tout le monde. Sous-titres réalisés par la communauté d'Amara.org",
 );
 check(
   'legitimate "merci" is NEVER scrubbed',
@@ -230,14 +230,14 @@ check(
   'Je te remercie, merci beaucoup Paul.',
 );
 check(
-  'trailing bare-dots artefact → EMPTY',
+  'dictated punctuation survives raw cleanup',
   cleanupTranscription('...', 'fr'),
-  '',
+  '...',
 );
 check(
-  'fillers stripped in raw mode',
+  'raw mode preserves hesitations',
   cleanupTranscription('euh donc voilà le rapport euh final', 'fr'),
-  'donc voilà le rapport final',
+  'euh donc voilà le rapport euh final',
 );
 
 console.log(failures === 0 ? '\nALL HALLUCINATION-FILTER TESTS PASSED' : `\n${failures} FAILURE(S)`);

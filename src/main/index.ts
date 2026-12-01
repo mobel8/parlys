@@ -13,6 +13,7 @@ import {
 } from './services/focus';
 import { getSettings, setSettings } from './services/config';
 import { initUpdater } from './updater';
+import { isSafeExternalUrl, isTrustedRendererUrl } from './services/renderer-security';
 import { getTheme, DEFAULT_EFFECTS } from '../shared/themes';
 
 // Force the app name BEFORE any userData-dependent API runs. Without this,
@@ -121,9 +122,30 @@ interface WindowCtx {
   density: Density;
   pillMoveTimer: NodeJS.Timeout | null;
   disposed: boolean;
+  dictation?: { done: Promise<void>; finish: () => void };
+  recoveryAvailable?: boolean;
 }
 
 let current: WindowCtx | null = null;
+
+// A density switch destroys the renderer and its PCM archive. Arbitrate
+// capture starts in main so a click during the final swap cannot start
+// recording in an outgoing window.
+function beginDictation(sender: Electron.WebContents): boolean {
+  const ctx = current;
+  if (!ctx || ctx.win.webContents !== sender || ctx.disposed || ctx.dictation) return false;
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => { finish = resolve; });
+  ctx.dictation = { done, finish };
+  ctx.recoveryAvailable = false;
+  return true;
+}
+
+function finishDictation(ctx: WindowCtx, recoveryAvailable = false): void {
+  ctx.recoveryAvailable = recoveryAvailable;
+  ctx.dictation?.finish();
+  ctx.dictation = undefined;
+}
 /** Serialises density swaps so overlapping clicks can't race each other. */
 let swapInFlight: Promise<void> | null = null;
 
@@ -323,6 +345,8 @@ function buildWindow(density: Density): WindowCtx {
   }
 
   const ctx: WindowCtx = { win, density, pillMoveTimer: null, disposed: false };
+  win.once('closed', () => finishDictation(ctx));
+  win.webContents.on('render-process-gone', () => finishDictation(ctx));
 
   if (density === 'compact') {
     // Persist pill position on drag end (debounced). We deliberately capture
@@ -461,13 +485,19 @@ function waitForFirstPaint(ctx: WindowCtx): Promise<void> {
     let rendererReady = false;
     let settled = false;
 
-    const maybeResolve = () => {
-      if (settled || !nativeReady || !rendererReady) return;
+    const finish = () => {
+      if (settled) return;
       settled = true;
       ipcMain.off('parlys:renderer-ready', onRendererReady);
+      ctx.win.off('ready-to-show', onReadyToShow);
+      ctx.win.off('closed', finish);
       clearTimeout(cap);
       clearTimeout(softCap);
       resolve();
+    };
+
+    const maybeResolve = () => {
+      if (nativeReady && rendererReady) finish();
     };
 
     const onReadyToShow = () => {
@@ -483,6 +513,7 @@ function waitForFirstPaint(ctx: WindowCtx): Promise<void> {
     };
 
     ctx.win.once('ready-to-show', onReadyToShow);
+    ctx.win.once('closed', finish);
     ipcMain.on('parlys:renderer-ready', onRendererReady);
 
     // Soft cap: if the native ready-to-show fired but rendererReady is
@@ -493,22 +524,13 @@ function waitForFirstPaint(ctx: WindowCtx): Promise<void> {
     // user sees a smooth fade-in regardless.
     const softCap = setTimeout(() => {
       if (settled) return;
-      if (nativeReady) {
-        settled = true;
-        ipcMain.off('parlys:renderer-ready', onRendererReady);
-        clearTimeout(cap);
-        resolve();
-      }
+      if (nativeReady) finish();
     }, 400);
 
     // Hard cap: show the window anyway after 1.5 s so a broken renderer
     // can never leave the user with a perpetually hidden pill/main window.
     const cap = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      ipcMain.off('parlys:renderer-ready', onRendererReady);
-      clearTimeout(softCap);
-      resolve();
+      finish();
     }, 1500);
   });
 }
@@ -539,8 +561,16 @@ async function createWindow(): Promise<void> {
   // Load the bundle and wait for BOTH the native ready-to-show and React's
   // rendererReady signal before showing the window, so the very first
   // visible frame is the correct pill / comfortable UI — no blank shell.
-  await loadRenderer(ctx);
-  await waitForFirstPaint(ctx);
+  // Subscribe before navigation: loadFile can resolve after both ready events.
+  const firstPaint = waitForFirstPaint(ctx);
+  try {
+    await loadRenderer(ctx);
+    await firstPaint;
+  } catch (err) {
+    disposeCtx(ctx);
+    if (current === ctx) current = null;
+    throw err;
+  }
 
   if (ctx.disposed || ctx.win.isDestroyed()) return;
 
@@ -579,8 +609,10 @@ async function createWindow(): Promise<void> {
  * Calls are serialised via `swapInFlight` so repeated clicks can't race.
  */
 async function swapDensity(density: Density, force = false, assumeVisible?: boolean): Promise<void> {
-  if (swapInFlight) { await swapInFlight; }
-  swapInFlight = (async () => {
+  const recoveryAtRequest = current?.recoveryAvailable ? current : null;
+  // Enqueue synchronously. Waiting before assigning lets multiple callers
+  // wake together and each build a competing replacement window.
+  const operation = (swapInFlight || Promise.resolve()).catch(() => {}).then(async () => {
     const prev = current;
     // `force` rebuilds even when the density is unchanged — used by the
     // transparency self-heal to recreate a pill whose alpha channel died
@@ -590,6 +622,10 @@ async function swapDensity(density: Density, force = false, assumeVisible?: bool
     // process just died can report isVisible()=false even though the user
     // was looking at it — the heal captures the truth at event time.
     if (!force && prev && prev.density === density && !prev.win.isDestroyed()) return;
+    if (force && prev && prev.density !== density) return; // obsolete compact-window repair
+    while (prev?.dictation) await prev.dictation.done;
+    if (prev?.recoveryAvailable && (force || recoveryAtRequest !== prev)) return;
+    if ((app as any).isQuitting) return;
 
     // 1. Persist BEFORE building so the new renderer hydrates with the
     //    correct density on first paint.
@@ -597,14 +633,20 @@ async function swapDensity(density: Density, force = false, assumeVisible?: bool
 
     // 2. Build hidden + load.
     const next = buildWindow(density);
+    const firstPaint = waitForFirstPaint(next);
     try {
       await loadRenderer(next);
+      await firstPaint;
     } catch (e) {
       console.warn('[swap] loadRenderer failed', e);
       disposeCtx(next);
+      if (prev && !prev.win.isDestroyed()) setSettings({ density: prev.density });
       return;
     }
-    await waitForFirstPaint(next);
+    if (next.disposed || next.win.isDestroyed() || (app as any).isQuitting) {
+      disposeCtx(next);
+      return;
+    }
 
     // 3. Tell the OLD renderer to fade-out (120 ms CSS transition).
     //    The new renderer, off-screen, is already mid-fade-in from its
@@ -616,10 +658,22 @@ async function swapDensity(density: Density, force = false, assumeVisible?: bool
     //    new window appeared, perceived as a visible "step" in the swap.
     const wasVisible = typeof assumeVisible === 'boolean'
       ? assumeVisible
-      : (prev ? prev.win.isVisible() : true);
-    if (prev && !prev.win.isDestroyed() && wasVisible) {
+      : (prev && !prev.win.isDestroyed() ? prev.win.isVisible() : true);
+    if (prev && !prev.dictation && !prev.recoveryAvailable && !prev.win.isDestroyed() && wasVisible) {
       try { prev.win.webContents.send('parlys:densitySwapOut'); } catch { /* ignore */ }
       await new Promise<void>((r) => setTimeout(r, 160));
+    }
+    // A hotkey or click can arrive while the replacement loads or the old
+    // window fades. Its toggle/stop still belongs to the old renderer.
+    while (prev?.dictation) await prev.dictation.done;
+    if (prev?.recoveryAvailable && (force || recoveryAtRequest !== prev)) {
+      disposeCtx(next);
+      setSettings({ density: prev.density });
+      return;
+    }
+    if (next.disposed || next.win.isDestroyed() || (app as any).isQuitting) {
+      disposeCtx(next);
+      return;
     }
 
     // 4. Show the new window. Its #root is either already at opacity 1
@@ -642,8 +696,11 @@ async function swapDensity(density: Density, force = false, assumeVisible?: bool
     if (prev) {
       setImmediate(() => disposeCtx(prev));
     }
-  })();
-  try { await swapInFlight; } finally { swapInFlight = null; }
+  });
+  swapInFlight = operation;
+  try { await operation; } finally {
+    if (swapInFlight === operation) swapInFlight = null;
+  }
 }
 
 /**
@@ -754,16 +811,12 @@ function reconcileAutoStart(): void {
  * in the user's default browser instead.
  */
 function isAllowedRendererOrigin(url: string): boolean {
-  try {
-    const u = new URL(url);
-    if (u.protocol === 'file:') return true;
-    if (isDev && u.origin === new URL(DEV_URL).origin) return true;
-    // DevTools extensions use devtools:// — tolerated.
-    if (u.protocol === 'devtools:') return true;
-    return false;
-  } catch {
-    return false;
-  }
+  return isTrustedRendererUrl(url);
+}
+
+function openExternalWebLink(url: string): void {
+  if (!isSafeExternalUrl(url)) return;
+  void shell.openExternal(url).catch((err) => console.warn('[navigation] openExternal failed', err));
 }
 
 /**
@@ -778,37 +831,45 @@ function installNavigationGuards(): void {
     contents.on('will-navigate', (e, url) => {
       if (!isAllowedRendererOrigin(url)) {
         e.preventDefault();
-        try { shell.openExternal(url); } catch {}
+        openExternalWebLink(url);
       }
     });
 
     // Any target=_blank link or window.open() opens in the user's default
     // browser — we never spawn a new BrowserWindow from the renderer.
     contents.setWindowOpenHandler(({ url }) => {
-      try { shell.openExternal(url); } catch {}
+      openExternalWebLink(url);
       return { action: 'deny' };
     });
 
     // Refuse <webview> attachment in case the flag ever slips back on.
     contents.on('will-attach-webview', (e) => e.preventDefault());
+    contents.on('will-frame-navigate', (e) => {
+      if (!isAllowedRendererOrigin(e.url)) e.preventDefault();
+    });
+    contents.on('will-redirect', (e, url) => {
+      if (!isAllowedRendererOrigin(url)) e.preventDefault();
+    });
 
     // Permission handler — explicit allow-list scoped to our OWN renderer
     // origin (file:// in prod, the Vite dev server in dev). Without the
     // origin scope, any HTML page our renderer somehow loaded could grab
     // the mic. We also refuse 'media' requests that include video — this
     // is a dictation app, never a camera app.
-    contents.session.setPermissionRequestHandler((_wc, permission, cb, details) => {
+    contents.session.setPermissionRequestHandler((wc, permission, cb, details) => {
       if (permission !== 'media') return cb(false);
+      if (!wc || wc.isDestroyed() || !isTrustedRendererUrl(wc.getURL()) || !details.isMainFrame) return cb(false);
       const url = (details as any)?.requestingUrl as string | undefined;
       if (!url || !isAllowedRendererOrigin(url)) return cb(false);
       const types = (details as any)?.mediaTypes as string[] | undefined;
-      if (Array.isArray(types) && types.includes('video')) return cb(false);
-      cb(true);
+      cb(Array.isArray(types) && types.length > 0 && types.every((type) => type === 'audio'));
     });
     // Mirror for navigator.permissions.query() (synchronous path).
-    contents.session.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
+    contents.session.setPermissionCheckHandler((wc, permission, _requestingOrigin, details) => {
       if (permission !== 'media') return false;
-      return !!requestingOrigin && isAllowedRendererOrigin(requestingOrigin);
+      if (!wc || wc.isDestroyed() || !isTrustedRendererUrl(wc.getURL()) || !details.isMainFrame) return false;
+      return details.mediaType === 'audio' && typeof details.requestingUrl === 'string'
+        && isTrustedRendererUrl(details.requestingUrl);
     });
   });
 }
@@ -836,6 +897,12 @@ if (process.env.PARLYS_FAKE_AUDIO) {
 app.whenReady().then(async () => {
   installNavigationGuards();
   registerIpc();
+  ipcMain.on('parlys:beginDictation', (e) => {
+    e.returnValue = beginDictation(e.sender);
+  });
+  ipcMain.on('parlys:finishDictation', (e, recoveryAvailable) => {
+    if (current && e.sender === current.win.webContents) finishDictation(current, recoveryAvailable === true);
+  });
   // macOS: probe Accessibility permission at boot. Without it, our osascript
   // keystroke injection runs but the OS silently drops the keys — paste
   // looks broken with zero error. The probe logs a clear warning telling

@@ -5,6 +5,15 @@ Toutes les modifications notables de Parlys sont documentées ici.
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/)
 et le projet adhère au [Versionnement Sémantique](https://semver.org/lang/fr/).
 
+## [1.10.7] — 2026-11-23
+
+### Corrigé
+
+- La capture conserve les passages parlés à faible volume et les mots prononcés après une pause.
+- Les dictées longues sont traitées par morceaux. Le raccord entre deux transcriptions accepte les variations de reconnaissance.
+- La pastille attend la fin d’une dictée et de son traitement avant de recréer la fenêtre.
+- En cas d’échec de la transcription, la pastille et la fenêtre principale permettent d’enregistrer la prise en WAV avant de commencer une nouvelle dictée.
+
 ## [1.10.6] — 2026-07-19
 
 ### Modifié

@@ -40,19 +40,20 @@ import {
   sanitizeInjectionText,
 } from './services/validate';
 
-/**
- * Cache of the last language Whisper detected for each kind of audio
- * pipeline, used as a hint on the next call so the model skips its
- * language-detection step (~14 ms saved per call, measured).
- *
- * We bucket by pipeline because the user might dictate in French for
- * the interpreter but listen to English audio in the listener — we
- * don't want those to cross-pollute.
- *
- * Scope: in-memory only. Cleared on app restart, which is fine —
- * re-detecting once per session is imperceptible.
- */
-const LANG_HINTS: { interpret?: string; listener?: string } = {};
+// An explicit 'auto' must stay automatic on EVERY utterance. Reusing a
+// previous detection as a forced Whisper language corrupts bilingual audio.
+function sourceLanguage(requested: string | undefined, settings: Settings): string {
+  return requested || settings.language || 'auto';
+}
+
+function transcriptionSettingsKey(settings: Settings): string {
+  return JSON.stringify([
+    settings.language, settings.mode, settings.translateTo, settings.sttModel,
+    settings.sttPrompt, settings.groqApiKey, settings.llmEnabled,
+    settings.llmProvider, settings.llmModel, settings.llmApiKey,
+    settings.translateModel, settings.replacementsEnabled, settings.replacements,
+  ]);
+}
 
 /**
  * Per-stage deadlines for external (STT / LLM / TTS) calls.
@@ -84,6 +85,15 @@ const TTS_TIMEOUT_MS = 60_000; // full TTS stream for one utterance/sentence.
  */
 let currentInterpretAbort: AbortController | null = null;
 let currentSpeakAbort: AbortController | null = null;
+
+interface ContinuousInterpretQueue {
+  tail: Promise<void>;
+  pending: number;
+  bytes: number;
+}
+const continuousInterpretQueues = new Map<number, ContinuousInterpretQueue>();
+const MAX_CONTINUOUS_PHRASES = 32;
+const MAX_CONTINUOUS_QUEUED_BYTES = 32 * 1024 * 1024;
 
 /**
  * Distinguish a "superseded" abort (a newer request quietly replaced this
@@ -129,6 +139,9 @@ interface SpecEntry {
   promise: Promise<PipelineResult>;
   abort: AbortController;
   createdAt: number;
+  ownerId: number;
+  settingsKey: string;
+  committing: boolean;
 }
 const specRegistry = new Map<string, SpecEntry>();
 const SPEC_TTL_MS = 120_000;
@@ -297,8 +310,8 @@ export function registerIpc(): void {
     req: TranscribeRequest,
     t0: number,
     signal?: AbortSignal,
+    settings: Settings = getSettings(),
   ): Promise<PipelineResult> {
-    const settings = getSettings();
     const tag = req.speculative ? `spec ${req.specId}` : 'classic';
     const buf = Buffer.from(req.audioBase64, 'base64');
     console.log(
@@ -316,37 +329,23 @@ export function registerIpc(): void {
     }
 
     const t1 = Date.now();
-    // Per-stage deadline so a stalled Groq socket can't hang this handler
-    // forever. dispose() in finally guarantees the timer never leaks. The
-    // external `signal` (speculative supersede) chains in so an obsolete
-    // speculation stops burning bandwidth the moment it's replaced.
-    const sttAb = abortableSignal(STT_TIMEOUT_MS, signal);
-    let r: Awaited<ReturnType<typeof transcribeWithGroq>>;
-    try {
-      r = await transcribeWithGroq(buf, req.mimeType, settings, sttAb.signal, {
-        // Client speech geometry → timestamp cross-check in the segment/word
-        // hallucination filter (dictation pipeline only).
-        speechMeta: req.speech,
-        // Never spend 429 retries on a speculative call the user may never
-        // commit; the classic path at stop-time retries as usual.
-        maxRetries: req.speculative ? 0 : undefined,
-      });
-    } finally {
-      sttAb.dispose();
-    }
+    // Whisper bounds each upload separately so progressing long dictations
+    // do not expire while later chunks are still queued.
+    const r = await transcribeWithGroq(buf, req.mimeType,
+      { ...settings, language: sourceLanguage(req.language, settings) }, signal, {
+      speechMeta: req.speech,
+      maxRetries: req.speculative ? 0 : undefined,
+    });
     const t2 = Date.now();
     // NOTE: the `groq whisper:` prefix is parsed by scripts/_e2e-mic.js and
     // scripts/_bench-latency.js — keep it stable, tag goes at the end.
     console.log(`[transcribe] groq whisper: ${t2 - t1}ms → "${r.text.slice(0, 80)}" (lang=${r.language || '?'}) [${tag}]`);
 
-    // Hallucination + filler scrubbing — runs in EVERY mode (incl. raw)
-    // because the LLM modes are the only thing that used to strip
-    // "euh"/"um" and we don't want raw mode to be the broken one. The
-    // hallucination filter also catches "Merci d'avoir regardé"-style
-    // YouTube tails Whisper emits on trailing silence.
+    // Normalize whitespace without deleting lexical content. Acoustic
+    // confidence filtering lives in Whisper; rewriting is a mode choice.
     const cleaned = cleanupTranscription(r.text, r.language || settings.language);
     if (cleaned !== r.text) {
-      console.log(`[transcribe] cleanup: ${r.text.length}→${cleaned.length}ch (fillers/hallucinations)`);
+      console.log(`[transcribe] cleanup: ${r.text.length}→${cleaned.length}ch (whitespace)`);
     }
 
     // Custom dictionary (replacements) — applied to the cleaned Whisper
@@ -391,7 +390,7 @@ export function registerIpc(): void {
     // pipeline is defending against.
     if (req.mode !== 'raw' && final.trim()) {
       const ps = Date.now();
-      const langHint = translateTo || r.language;
+      const langHint = (translateTo && !translateFailed ? translateTo : r.language) || sourceLanguage(req.language, settings);
       const ppAb = abortableSignal(LLM_TIMEOUT_MS, signal);
       try {
         final = await postProcess(final, req.mode, settings, langHint, () => { postProcessFailed = true; }, ppAb.signal);
@@ -412,7 +411,7 @@ export function registerIpc(): void {
       finalText: final,
       mode: req.mode,
       language: r.language || req.language || 'auto',
-      translatedTo: translateTo || undefined,
+      translatedTo: translateFailed ? undefined : translateTo || undefined,
       durationMs,
       audioMs: req.audioMs ?? 0,
       tags: [],
@@ -426,7 +425,7 @@ export function registerIpc(): void {
         rawText,
         finalText: final,
         detectedLanguage: r.language,
-        translatedTo: translateTo || undefined,
+        translatedTo: translateFailed ? undefined : translateTo || undefined,
         durationMs,
         postProcessFailed: postProcessFailed || undefined,
         translateFailed: translateFailed || undefined,
@@ -441,13 +440,20 @@ export function registerIpc(): void {
    * speculative commit so both behave byte-for-byte the same.
    * Returns whether the text was injected from main.
    */
-  async function applyTranscriptionSideEffects(pr: PipelineResult): Promise<boolean> {
+  async function applyTranscriptionSideEffects(pr: PipelineResult): Promise<{
+    injected: boolean; injectionFailed?: boolean;
+  }> {
     const settings = getSettings();
     const final = pr.final;
+    // A silent clip must neither erase the user's clipboard nor create an
+    // empty history entry.
+    if (!final.trim()) return { injected: false };
 
-    // Write the clipboard NOW (cheap, sync).
-    if (settings.autoCopy || settings.autoInject) {
-      try { clipboard.writeText(final); } catch { /* clipboard busy */ }
+    // Automatic injection owns the clipboard inside its serialized queue.
+    // Pre-copying here would let a second dictation overwrite the first
+    // while it waits for hotkey release.
+    if (settings.autoCopy && !settings.autoInject) {
+      try { clipboard.writeText(sanitizeInjectionText(final)); } catch { /* clipboard busy */ }
     }
 
     // Inject DIRECTLY from main when autoInject is on, instead of returning
@@ -457,25 +463,24 @@ export function registerIpc(): void {
     // + cleanup finish here. The renderer skips its own injectText when it
     // sees `injected: true`, so there's no double paste.
     let injected = false;
+    let injectionFailed = false;
     if (settings.autoInject && final.trim()) {
       try { await injectText(final); injected = true; }
-      catch (e) { console.warn('[transcribe] main-side inject failed, renderer will retry:', e); }
+      catch (e) {
+        injectionFailed = true;
+        console.warn('[transcribe] injection failed; preserve text without automatic retry:', e);
+      }
     }
 
-    // Defer the history write OFF the critical path. addHistory() does a
-    // synchronous load + JSON.parse + JSON.stringify + writeFileSync of the
-    // ENTIRE history file (up to 1000 entries / 500 KB+), which blocks the
-    // main-process event loop for 20-100 ms — including the injectText IPC
-    // the renderer fires right after this response. setImmediate runs it
-    // after the IPC reply is flushed, so the paste is never delayed by disk.
+    // Persist after injection and before acknowledging success. Otherwise
+    // the renderer can refresh history before the deferred write, and quit
+    // immediately after a successful dictation can lose that entry.
     if (pr.historyEntry) {
       const entry = pr.historyEntry;
-      setImmediate(() => {
-        try { addHistory(entry); }
-        catch (e) { console.warn('[transcribe] deferred addHistory failed:', e); }
-      });
+      try { addHistory(entry); }
+      catch (e) { console.warn('[transcribe] addHistory failed:', e); }
     }
-    return injected;
+    return { injected, injectionFailed: injectionFailed || undefined };
   }
 
   ipcMain.handle(IPC.TRANSCRIBE, async (_e, rawReq: unknown): Promise<TranscribeResponse> => {
@@ -489,7 +494,7 @@ export function registerIpc(): void {
     // configured post-process LLM origin in case the renderer's record-start
     // PREWARM was dropped. Fire-and-forget; the pooled socket is reused by
     // the Whisper POST + post-process below.
-    prewarmGroq(settings.groqApiKey || settings.llmApiKey || '');
+    prewarmGroq(settings.groqApiKey || '');
     if (req.mode !== 'raw') prewarmLlm(settings);
 
     // --- SPECULATIVE: run the pipeline sans side effects, park the result.
@@ -500,7 +505,7 @@ export function registerIpc(): void {
       // an obsolete Whisper call stops burning bandwidth/rate-limit.
       abortSpecEntries('superseded by newer speculation');
       const abort = new AbortController();
-      const promise = runTranscription(req, t0, abort.signal).catch((err: any): PipelineResult => ({
+      const promise = runTranscription(req, t0, abort.signal, settings).catch((err: any): PipelineResult => ({
         final: '',
         historyEntry: null,
         response: {
@@ -508,7 +513,10 @@ export function registerIpc(): void {
           durationMs: Date.now() - t0, error: err?.message || String(err),
         },
       }));
-      specRegistry.set(req.specId, { promise, abort, createdAt: Date.now() });
+      specRegistry.set(req.specId, {
+        promise, abort, createdAt: Date.now(), ownerId: _e.sender.id,
+        settingsKey: transcriptionSettingsKey(settings), committing: false,
+      });
       const pr = await promise;
       console.log(`[latency] spec ${req.specId} pipeline=${Date.now() - t0}ms ok=${pr.response.ok}`);
       return pr.response;
@@ -518,9 +526,9 @@ export function registerIpc(): void {
     abortSpecEntries('superseded by classic transcription');
     try {
       const pr = await runTranscription(req, t0);
-      const injected = await applyTranscriptionSideEffects(pr);
-      console.log(`[latency] classic total=${Date.now() - t0}ms injected=${injected}`);
-      return { ...pr.response, injected, durationMs: Date.now() - t0 };
+      const delivery = await applyTranscriptionSideEffects(pr);
+      console.log(`[latency] classic total=${Date.now() - t0}ms injected=${delivery.injected}`);
+      return { ...pr.response, ...delivery, durationMs: Date.now() - t0 };
     } catch (err: any) {
       console.error('[transcribe] error:', err?.message || err);
       return {
@@ -548,23 +556,33 @@ export function registerIpc(): void {
     if (!req) return miss('invalid request');
     purgeExpiredSpecs();
     const entry = specRegistry.get(req.specId);
-    if (!entry) {
+    if (!entry || entry.ownerId !== _e.sender.id || entry.committing) {
       console.warn(`[latency] spec-commit MISS ${req.specId} (not in registry)`);
       return miss('speculation introuvable');
     }
-    specRegistry.delete(req.specId);
+    entry.committing = true;
     const pr = await entry.promise;
     const waitedMs = Date.now() - t0;
+    // Keep the entry registered while awaiting it so superseding work can
+    // still cancel it. Never commit a result made with stale preferences.
+    if (specRegistry.get(req.specId) !== entry || entry.abort.signal.aborted) {
+      return miss('speculation annulée');
+    }
+    specRegistry.delete(req.specId);
+    if (entry.settingsKey !== transcriptionSettingsKey(getSettings())
+      || Date.now() - entry.createdAt > SPEC_TTL_MS) {
+      return miss('paramètres modifiés ou speculation expirée');
+    }
     if (!pr.response.ok) {
       console.warn(`[latency] spec-commit ${req.specId} pipeline had FAILED (${pr.response.error}) → renderer falls back`);
       return { ...pr.response, specMiss: true };
     }
-    const injected = await applyTranscriptionSideEffects(pr);
+    const delivery = await applyTranscriptionSideEffects(pr);
     console.log(
       `[latency] spec-commit ${req.specId} waited=${waitedMs}ms total=${Date.now() - t0}ms ` +
-      `injected=${injected} → "${pr.final.slice(0, 60)}"`,
+      `injected=${delivery.injected} → "${pr.final.slice(0, 60)}"`,
     );
-    return { ...pr.response, injected, durationMs: Date.now() - t0 };
+    return { ...pr.response, ...delivery, durationMs: Date.now() - t0 };
   });
 
   // -------------------------------------------------------------------
@@ -595,19 +613,41 @@ export function registerIpc(): void {
       }
     };
 
-    // ABORT-PREVIOUS (#6): a new interpret supersedes any still-streaming one.
-    // We abort the prior controller with reason 'superseded' (its handler will
-    // emit a CLEAN done sentinel for ITS OWN requestId and bail) and install
-    // ours. Every per-stage deadline below chains to `reqAbort.signal` as its
-    // external signal, so a supersede cancels whatever stage we're currently in.
-    currentInterpretAbort?.abort('superseded');
-    const reqAbort = new AbortController();
-    currentInterpretAbort = reqAbort;
-
     const t0 = Date.now();
+    let continuousQueue: ContinuousInterpretQueue | undefined;
+    let releaseContinuous: (() => void) | undefined;
+    if (req.continuous) {
+      const queue = continuousInterpretQueues.get(sender.id)
+        || { tail: Promise.resolve(), pending: 0, bytes: 0 };
+      // Protect memory when speech arrives faster than the provider processes
+      // it. Rejection is visible and closes the matching player; never silently
+      // discard an older, already accepted phrase to make room for a new one.
+      if (queue.pending >= MAX_CONTINUOUS_PHRASES
+        || queue.bytes + req.audioBase64.length > MAX_CONTINUOUS_QUEUED_BYTES) {
+        const error = 'La traduction a pris du retard. Attendez la fin des phrases en cours.';
+        send({ requestId: req.requestId, seq: 0, chunkBase64: '', mime: 'audio/mpeg', done: true, error });
+        return { ok: false, requestId: req.requestId, rawText: '', translatedText: '', durationMs: 0, error };
+      }
+      continuousQueue = queue;
+      const preceding = queue.tail;
+      queue.tail = new Promise<void>((resolve) => { releaseContinuous = resolve; });
+      queue.pending++;
+      queue.bytes += req.audioBase64.length;
+      continuousInterpretQueues.set(sender.id, queue);
+      await preceding;
+    } else {
+      // Explicit one-shot requests retain replacement semantics. Continuous
+      // phrases own separate controllers and must never cancel one another.
+      currentInterpretAbort?.abort('superseded');
+    }
+    const reqAbort = new AbortController();
+    if (!req.continuous) currentInterpretAbort = reqAbort;
+
     let seq = 0;
     let ttfbMs: number | undefined;
+    let ttsQueue: Promise<void> = Promise.resolve();
     try {
+      if (sender.isDestroyed()) throw new Error('Fenêtre de traduction fermée.');
       const settings = getSettings();
       const buf = Buffer.from(req.audioBase64, 'base64');
       console.log(`[interpret] received audio: ${buf.length} bytes (${req.mimeType}) → ${req.targetLang}`);
@@ -620,7 +660,7 @@ export function registerIpc(): void {
       // global agent keeps pooled for ~60 s. When we then POST to the
       // real endpoints, no TCP + TLS handshake → ~40-100 ms saved per
       // host, compounded over Whisper + translate + TTS.
-      prewarmGroq(settings.groqApiKey || settings.llmApiKey || '');
+      prewarmGroq(settings.groqApiKey || '');
       // The interpreter's translate step runs on translateBackend() — which
       // is Cerebras when that provider is selected. Warm it too.
       prewarmLlm(settings);
@@ -630,20 +670,9 @@ export function registerIpc(): void {
 
       // 1) Whisper transcription in the SOURCE language.
       //
-      // Language-hint waterfall (fastest detection wins):
-      //   1. explicit req.sourceLang from the client (user picked a lang)
-      //   2. cached lang from the previous interpret in this session
-      //      (auto-learning — 99% of users stay in one lang per session)
-      //   3. settings.language if not 'auto' (configured globally)
-      //   4. fall back to auto-detect (costs ~14 ms extra on Groq)
       const t1 = Date.now();
-      const explicitLang = req.sourceLang && req.sourceLang !== 'auto' ? req.sourceLang : '';
-      const hintLang = explicitLang
-        || LANG_HINTS.interpret
-        || (settings.language && settings.language !== 'auto' ? settings.language : '');
-      const whisperSettings = hintLang
-        ? { ...settings, language: hintLang }
-        : settings;
+      const hintLang = sourceLanguage(req.sourceLang, settings);
+      const whisperSettings = { ...settings, language: hintLang };
       const sttAb = abortableSignal(STT_TIMEOUT_MS, reqAbort.signal);
       let r: Awaited<ReturnType<typeof transcribeWithGroq>>;
       try {
@@ -651,15 +680,10 @@ export function registerIpc(): void {
       } finally {
         sttAb.dispose();
       }
-      // Refresh the cache with whatever Whisper actually detected so
-      // the NEXT call benefits from the hint. Normalized to lower-case.
-      if (r.language && typeof r.language === 'string') {
-        LANG_HINTS.interpret = r.language.toLowerCase();
-      }
+      reqAbort.signal.throwIfAborted();
       console.log(`[interpret] whisper: ${Date.now() - t1}ms → "${r.text.slice(0, 80)}" (lang=${r.language || '?'}, hint=${hintLang || 'auto'})`);
 
-      // Strip fillers + Whisper hallucinations before translation so the
-      // target language doesn't get a translated "Merci d'avoir regardé".
+      // Preserve source words before translation, including valid closings.
       const cleaned = cleanupTranscription(r.text, r.language || hintLang);
       let rawText = cleaned;
       if (settings.replacementsEnabled !== false && settings.replacements?.length) {
@@ -691,9 +715,11 @@ export function registerIpc(): void {
       // clears the timer. An aborted TTS fetch throws → caught by the handler's
       // outer catch, which emits the (clean or error) done sentinel.
       const dispatchTTS = async (partial: string): Promise<void> => {
+        reqAbort.signal.throwIfAborted();
         const ttsAb = abortableSignal(TTS_TIMEOUT_MS, reqAbort.signal);
         try {
           for await (const { chunk, mime } of streamTTS(settings, partial, { language: req.targetLang, signal: ttsAb.signal })) {
+            reqAbort.signal.throwIfAborted();
             if (ttfbMs === undefined) {
               ttfbMs = Date.now() - t2;
               console.log(`[interpret] first audio chunk after ${ttfbMs}ms from translate start`);
@@ -717,7 +743,6 @@ export function registerIpc(): void {
       // before emitting the final done-sentinel. We never kick off
       // more than one TTS at a time — sequential playback is the
       // desired UX (otherwise the user hears two voices overlap).
-      let ttsQueue: Promise<void> = Promise.resolve();
       // First error from any ordered TTS task. Each enqueue attaches a
       // .catch so a rejected dispatch can never become an ORPHANED unhandled
       // rejection when the translate loop throws first (e.g. on supersede) and
@@ -740,6 +765,7 @@ export function registerIpc(): void {
       const trAb = abortableSignal(LLM_TIMEOUT_MS, reqAbort.signal);
       try {
         for await (const delta of streamTranslate(rawText, req.targetLang, settings, r.language, trAb.signal)) {
+          reqAbort.signal.throwIfAborted();
           translatedFull += delta;
           pending += delta;
           if (!speakOn) continue;
@@ -794,6 +820,7 @@ export function registerIpc(): void {
 
       // Drain every TTS call we kicked off before signalling completion.
       await ttsQueue;
+      reqAbort.signal.throwIfAborted();
       // Re-throw a TTS failure captured on the ordered chain so it reaches
       // the catch below (→ error sentinel) instead of being silently dropped.
       if (ttsError) throw ttsError;
@@ -840,6 +867,11 @@ export function registerIpc(): void {
       //     so this never disturbs the new request's player.
       //   - timeout / any other error → emit done WITH an error so the UI warns.
       const superseded = reqAbort.signal.aborted && isSupersededReason(reqAbort.signal.reason);
+      // A translation failure may happen while its first TTS sentence is
+      // still running. Stop and drain it before emitting done / releasing the
+      // continuous queue, so late chunks cannot follow the terminal sentinel.
+      if (!reqAbort.signal.aborted) reqAbort.abort(err);
+      await ttsQueue;
       if (superseded) {
         console.warn('[interpret] superseded by a newer request — finishing old phrase quietly');
         send({ requestId: req.requestId, seq: seq++, chunkBase64: '', mime: 'audio/mpeg', done: true });
@@ -876,6 +908,14 @@ export function registerIpc(): void {
       // may have already replaced (and superseded) us, in which case it owns
       // the slot now and must not be cleared.
       if (currentInterpretAbort === reqAbort) currentInterpretAbort = null;
+      if (continuousQueue) {
+        continuousQueue.pending--;
+        continuousQueue.bytes -= req.audioBase64.length;
+        releaseContinuous?.();
+        if (continuousQueue.pending === 0 && continuousInterpretQueues.get(sender.id) === continuousQueue) {
+          continuousInterpretQueues.delete(sender.id);
+        }
+      }
     }
   });
 
@@ -889,7 +929,7 @@ export function registerIpc(): void {
   // -------------------------------------------------------------------
   ipcMain.on(IPC.PREWARM, () => {
     const settings = getSettings();
-    prewarmGroq(settings.groqApiKey || settings.llmApiKey || '');
+    prewarmGroq(settings.groqApiKey || '');
     // Warm the configured post-process LLM origin too (often Cerebras — a
     // different origin than Groq), so the dictation post-process doesn't pay
     // a cold TLS handshake on the paste path.
@@ -1026,11 +1066,8 @@ export function registerIpc(): void {
       if (buf.length < 1200) {
         return { ok: false, text: '', error: 'audio too short' };
       }
-      const explicitLangL = req.sourceLang && req.sourceLang !== 'auto' ? req.sourceLang : '';
-      const listenerHint = explicitLangL
-        || LANG_HINTS.listener
-        || (settings.language && settings.language !== 'auto' ? settings.language : '');
-      const whisperSettings = listenerHint ? { ...settings, language: listenerHint } : settings;
+      const listenerHint = sourceLanguage(req.sourceLang, settings);
+      const whisperSettings = { ...settings, language: listenerHint };
       const sttAb = abortableSignal(STT_TIMEOUT_MS);
       let wh: Awaited<ReturnType<typeof transcribeWithGroq>>;
       try {
@@ -1038,11 +1075,7 @@ export function registerIpc(): void {
       } finally {
         sttAb.dispose();
       }
-      if (wh.language && typeof wh.language === 'string') {
-        LANG_HINTS.listener = wh.language.toLowerCase();
-      }
-      // Same cleanup as the dictation/interpret pipelines so the listener
-      // transcript stays free of "Merci d'avoir regardé" and "euh".
+      // Same lexical preservation as the dictation/interpret pipelines.
       const cleaned = cleanupTranscription(wh.text, wh.language || listenerHint);
       // Match the transcribe/interpret pipelines' truthiness exactly
       // (`!== false` applies when the flag is true OR undefined) so the
@@ -1061,7 +1094,7 @@ export function registerIpc(): void {
       // never throws (it catches internally + falls back to source text), so
       // no try/catch is needed — we use its onFail callback to flag a silent
       // degradation so the contract matches the dictation pipeline.
-      if (tgt && tgt !== wh.language && tgt !== listenerHint) {
+      if (tgt && tgt !== (wh.language || listenerHint)) {
         const trAb = abortableSignal(LLM_TIMEOUT_MS);
         try {
           translated = await translateText(text, tgt, settings, wh.language, () => { translateFailed = true; }, trAb.signal);

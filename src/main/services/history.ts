@@ -10,7 +10,7 @@ function filePath(): string {
   return join(app.getPath('userData'), 'history.json');
 }
 
-function load(): HistoryEntry[] {
+function load(forWrite = false): HistoryEntry[] {
   const fp = filePath();
   // A genuinely absent file legitimately means "no history yet".
   if (!existsSync(fp)) return [];
@@ -23,11 +23,18 @@ function load(): HistoryEntry[] {
     // that lets the next save() overwrite still-present data — just bail out
     // without touching the file so the data on disk stays intact.
     console.warn(`[history] failed to read ${fp}; keeping file untouched:`, err);
+    if (forWrite) throw err;
     return [];
   }
 
   try {
-    return JSON.parse(raw) as HistoryEntry[];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.some((entry) => !entry
+      || typeof entry !== 'object' || typeof entry.id !== 'string'
+      || typeof entry.finalText !== 'string' || !Number.isFinite(entry.createdAt))) {
+      throw new Error('Invalid history structure');
+    }
+    return parsed as HistoryEntry[];
   } catch (err) {
     // File is present but corrupt/truncated (e.g. crash mid-write). Preserve it
     // before returning [] so the next save() cannot silently destroy it.
@@ -37,6 +44,7 @@ function load(): HistoryEntry[] {
       console.warn(`[history] ${fp} is corrupt; preserved as ${backup}:`, err);
     } catch (renameErr) {
       console.warn(`[history] ${fp} is corrupt and could not be preserved:`, renameErr);
+      if (forWrite) throw renameErr;
     }
     return [];
   }
@@ -80,7 +88,7 @@ export function listHistory(): HistoryEntry[] {
 }
 
 export function addHistory(entry: HistoryEntry): void {
-  const all = load();
+  const all = load(true);
   all.push(entry);
   // Cap at 1000 entries, preserving pinned ones
   if (all.length > 1000) {
@@ -94,19 +102,19 @@ export function addHistory(entry: HistoryEntry): void {
 }
 
 export function deleteHistory(id: string): void {
-  const all = load().filter((e) => e.id !== id);
+  const all = load(true).filter((e) => e.id !== id);
   save(all);
 }
 
 export function clearHistory(): void {
   // Preserve pinned entries so users don't lose favourites by mistake.
-  const all = load().filter((e) => e.pinned);
+  const all = load(true).filter((e) => e.pinned);
   save(all);
 }
 
 /** Flip the `pinned` flag on a given entry. Returns the new value. */
 export function togglePinHistory(id: string): boolean {
-  const all = load();
+  const all = load(true);
   const entry = all.find((e) => e.id === id);
   if (!entry) return false;
   entry.pinned = !entry.pinned;

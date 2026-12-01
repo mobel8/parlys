@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef } from 'react';
 import {
-  analyzeSpeech,
+  analyzeSpeechFrames,
+  frameRmsOfParts,
   analyzeFrameSeries,
-  trimToSpeech,
   speechMetaFor,
   SpeechAnalysis,
   SpeechMeta,
 } from '../../shared/speech-gate';
+import { DICTATION_SAMPLE_RATE, encodeDictationWav } from '../lib/pcm-wav';
 
 /**
  * Audio recorder built on a CONTINUOUS PCM RING BUFFER (not MediaRecorder).
@@ -28,8 +29,9 @@ import {
  *   circular Int16 ring buffer, continuously, for as long as the app runs.
  * - `start()` just records the current write position minus the pre-roll
  *   window — instant, no device spin-up, no recorder construction.
- * - `stop()` slices the ring from (start − pre-roll) to now, gates + trims
- *   it (speech-gate), encodes a WAV, and ships it.
+ * - During capture, full ring spans are archived before overwrite.
+ * - `stop()` analyzes the spans as one timeline, then encodes the
+ *   selected slices into a multipart WAV Blob.
  *
  * LIVENESS / SELF-HEAL (the "zombie mic" fix)
  * -------------------------------------------
@@ -54,7 +56,7 @@ import {
  *     `systemResumed` broadcast trigger targeted rebuilds.
  * Rebuilds reset the ring (writeCount=0), so a healed pipeline can never
  * ship pre-death stale audio. `rebuild()` is the ONLY destructive path and
- * preserves an in-flight capture by re-anchoring it on the fresh ring.
+ * finalizes an in-flight capture before resetting its ring.
  *
  * Test/diagnostic hooks (see `loadRenderer` in src/main/index.ts):
  *   - URL hash `;audioheal=0` (env PARLYS_AUDIO_HEAL=0) disables all healing
@@ -74,18 +76,10 @@ import {
  */
 
 const PREROLL_MS = 1000;       // capture this much audio from BEFORE the press
-/**
- * Max single-dictation length the ring can hold. 300 s (was 120): the user
- * dictates multi-minute monologues, and a capture longer than the ring
- * SILENTLY LOSES ITS BEGINNING (sliceRing clamps to the most-recent
- * RING_SECONDS — proven live: a 218 s capture shipped exactly 120 000 ms,
- * first sentences gone). 300 s × 48 kHz × 2 B = 28.8 MB preallocated, and
- * the shipped 16 kHz WAV stays ≈ 9.6 MB, well under Groq's 25 MB cap.
- * Beyond 300 s the clamp still applies but is now DETECTED and surfaced
- * (stats.truncatedMs → UI warning) instead of being silent.
- */
-const RING_SECONDS = 300;
-const PROCESSOR_FRAMES = 2048; // ScriptProcessor buffer (~43 ms @ 48k)
+/** Idle storage stays bounded; active captures archive full ring spans. */
+const RING_SECONDS = 60;       // covers the 45 s speculative window plus pre-roll
+// Completed ring spans are archived while capturing instead of overwritten.
+// Upload limits belong to provider-side WAV segmentation, not capture duration.
 
 // --- Liveness / self-heal tuning -------------------------------------------
 // Ticks arrive every ~43 ms while the graph is alive, so "fresh" can be tight.
@@ -114,16 +108,9 @@ const MIN_CLIP_MS = 250;         // shorter than this = accidental tap, drop
 // path, exactly as today.
 const SPEC_CHECK_EVERY_MS = 180;  // checker cadence while capturing
 const SPEC_SILENCE_MS = 600;      // trailing silence that triggers a fire
-// |specEnd − finalEnd| ≤ this at stop → same utterance, commit is safe. A
-// genuine resume moves the end by ≥ SPEC_SILENCE_MS + a word (≫ 800 ms);
-// what this tolerance absorbs is adaptive-threshold drift re-classifying
-// the LAST frames of the SAME utterance as silence accumulates (the audio
-// within the tolerance is inside the 320 ms tail margin either way).
-const SPEC_TOL_MS = 250;
 // Dedupe window for FIRING: don't re-speculate while the measured speech
 // end wobbles around the same utterance end (each refire = a wasted API
-// call). Kept wider than SPEC_TOL_MS: a suppressed refire at worst costs a
-// classic-path stop, never a wrong paste.
+// call). Commit separately requires identical trimmed PCM boundaries.
 const SPEC_DEDUPE_MS = 400;
 const SPEC_MIN_FRAMES = 20;       // don't even analyze under ~600 ms captured
 /**
@@ -162,64 +149,8 @@ export interface CaptureStats {
    * loss is never silent again.
    */
   truncatedMs?: number;
-}
-
-/**
- * Integer-factor downsample toward 16 kHz (Whisper's native rate) to cut the
- * WAV upload size ~3x vs 48 kHz. The box-filter average over `factor` samples
- * doubles as a cheap anti-alias low-pass, which is plenty for speech.
- *
- * NOTE: integer-factor only. A 48 kHz device → factor 3 → exactly 16 kHz. A
- * 44.1 kHz device (some macOS/Windows drivers ignore the 48k hint) → factor 3
- * → 14.7 kHz, slightly under Whisper's 16 kHz — a minor, inaudible headroom
- * loss for speech, never a pitch/playback error (the WAV header carries the
- * honest output rate). A fractional resampler would be needed for exact 16k
- * from 44.1k; not worth the complexity here.
- */
-function downsampleToward16k(input: Int16Array, inRate: number): { data: Int16Array; rate: number } {
-  const target = 16000;
-  if (inRate <= target + 1000) return { data: input, rate: inRate };
-  const factor = Math.round(inRate / target);
-  if (factor <= 1) return { data: input, rate: inRate };
-  const outLen = Math.floor(input.length / factor);
-  const out = new Int16Array(outLen);
-  for (let j = 0; j < outLen; j++) {
-    let sum = 0;
-    const base = j * factor;
-    for (let k = 0; k < factor; k++) sum += input[base + k];
-    out[j] = (sum / factor) | 0;
-  }
-  return { data: out, rate: Math.round(inRate / factor) };
-}
-
-function encodeWavMono16(samples: Int16Array, sampleRate: number): ArrayBuffer {
-  const dataBytes = samples.length * 2;
-  const buf = new ArrayBuffer(44 + dataBytes);
-  const view = new DataView(buf);
-  const writeStr = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + dataBytes, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true);            // PCM fmt chunk size
-  view.setUint16(20, 1, true);             // audio format = PCM
-  view.setUint16(22, 1, true);             // channels = mono
-  view.setUint32(24, sampleRate, true);    // sample rate
-  view.setUint32(28, sampleRate * 2, true);// byte rate (mono 16-bit)
-  view.setUint16(32, 2, true);             // block align
-  view.setUint16(34, 16, true);            // bits per sample
-  writeStr(36, 'data');
-  view.setUint32(40, dataBytes, true);
-  // Bulk-copy the PCM payload with a single typed-array set (memcpy speed)
-  // instead of ~n DataView.setInt16 calls. Electron only ever runs on
-  // little-endian x86/ARM and the WAV data chunk is LE, so a direct
-  // Int16Array view over the buffer is byte-correct. This matters because
-  // encode runs synchronously in stop() on the main thread while the user
-  // waits to paste — a 10 s phrase is ~160k samples, a 120 s one ~1.9M.
-  new Int16Array(buf, 44).set(samples);
-  return buf;
+  /** Capture was finalized early to preserve audio before a device reset. */
+  warning?: string;
 }
 
 export function useAudioRecorder(opts: {
@@ -256,6 +187,10 @@ export function useAudioRecorder(opts: {
   const sinkRef = useRef<GainNode | null>(null);
   const warmingRef = useRef<Promise<void> | null>(null);
   const mountedRef = useRef(true);
+  const pipelineEpochRef = useRef(0);
+  const captureEpochRef = useRef(0);
+  const startingRef = useRef(false);
+  const stopRef = useRef<((warning?: string) => void) | null>(null);
 
   // Ring buffer (Int16) + monotonically increasing absolute write counter.
   const ringRef = useRef<Int16Array | null>(null);
@@ -266,6 +201,9 @@ export function useAudioRecorder(opts: {
   // Capture session.
   const capturingRef = useRef(false);
   const captureStartRef = useRef<number>(0);    // absolute sample index
+  const captureArchiveRef = useRef<Int16Array[]>([]);
+  const archivedSamplesRef = useRef(0);
+  const consumedUntilRef = useRef(0);
 
   // Liveness bookkeeping. Date.now() (wall clock) everywhere: it jumps
   // forward across system sleep — exactly the signal the watchdog wants —
@@ -301,7 +239,7 @@ export function useAudioRecorder(opts: {
   const specSeqRef = useRef(0);
   // Last fired speculation: endAbs = ABSOLUTE ring sample index of the end
   // of qualified speech in the speculated clip (full-slice coordinates).
-  const lastSpecRef = useRef<{ id: string; endAbs: number; firedAt: number } | null>(null);
+  const lastSpecRef = useRef<{ id: string; endAbs: number; trimStartAbs: number; trimEndAbs: number; firedAt: number } | null>(null);
   const specBusyRef = useRef(false);
   const resetCaptureFrames = useCallback(() => {
     capFramesRef.current = { originAbs: -1, rms: [], acc: 0, accN: 0 };
@@ -326,6 +264,8 @@ export function useAudioRecorder(opts: {
    */
   const buildPipeline = useCallback(async (): Promise<void> => {
     if (warmingRef.current) return warmingRef.current;
+    if (!mountedRef.current || suspendedByAppRef.current) return;
+    const epoch = pipelineEpochRef.current;
     warmingRef.current = (async () => {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -336,10 +276,20 @@ export function useAudioRecorder(opts: {
           sampleRate: 48000,
         },
       });
-      if (!mountedRef.current) { stream.getTracks().forEach((t) => t.stop()); return; }
+      if (!mountedRef.current || epoch !== pipelineEpochRef.current || suspendedByAppRef.current) {
+        stream.getTracks().forEach((t) => t.stop()); return;
+      }
       streamRef.current = stream;
 
-      const ctx = new AudioContext();
+      // Capture at Whisper's native rate so an hour of PCM uses ~110 MiB.
+      // Keep the device-rate path for drivers that reject a custom context.
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioContext({ sampleRate: DICTATION_SAMPLE_RATE });
+      } catch (error) {
+        if (!(error instanceof DOMException) || error.name !== 'NotSupportedError') throw error;
+        ctx = new AudioContext();
+      }
       ctxRef.current = ctx;
       const sr = ctx.sampleRate || 48000;
       sampleRateRef.current = sr;
@@ -347,10 +297,11 @@ export function useAudioRecorder(opts: {
       ringLenRef.current = Math.floor(sr * RING_SECONDS);
       ringRef.current = new Int16Array(ringLenRef.current);
       writeCountRef.current = 0;
+      consumedUntilRef.current = 0;
 
       const source = ctx.createMediaStreamSource(stream);
       sourceRef.current = source;
-      const proc = ctx.createScriptProcessor(PROCESSOR_FRAMES, 1, 1);
+      const proc = ctx.createScriptProcessor(sr <= 24000 ? 512 : 2048, 1, 1);
       procRef.current = proc;
       // Zero-gain sink: ScriptProcessor only fires onaudioprocess while it's
       // connected to the destination, but we must NOT route the mic to the
@@ -360,6 +311,7 @@ export function useAudioRecorder(opts: {
       sinkRef.current = sink;
 
       proc.onaudioprocess = (e: AudioProcessingEvent) => {
+        if (epoch !== pipelineEpochRef.current || !mountedRef.current) return;
         // Liveness heartbeat FIRST — this stamp is the single source of
         // truth for "the pipeline is actually delivering samples".
         lastTickAtRef.current = Date.now();
@@ -381,7 +333,9 @@ export function useAudioRecorder(opts: {
         // Incremental 30 ms frame RMS for the current capture — feeds the
         // speculative end-of-utterance checker without any per-check
         // full-clip rescan. Idle path (not capturing) pays nothing.
-        const fa = capturing ? capFramesRef.current : null;
+        const captureSeconds = (archivedSamplesRef.current + wc - captureStartRef.current) / sr;
+        const needCaptureFrames = auditRef.current || captureSeconds * 1000 <= SPEC_MAX_CLIP_MS;
+        const fa = capturing && needCaptureFrames ? capFramesRef.current : null;
         if (fa && fa.originAbs < 0) fa.originAbs = wc;
         const frameLen = frameLenRef.current;
         for (let i = 0; i < input.length; i++) {
@@ -397,6 +351,17 @@ export function useAudioRecorder(opts: {
           // Float[-1,1] → Int16
           let v = s < 0 ? s * 0x8000 : s * 0x7fff;
           if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
+          // Preserve every sample before the ring wraps. Only long captures
+          // allocate archives; idle recording remains bounded to the ring.
+          if (capturingRef.current && wc - captureStartRef.current >= ringLen) {
+            const saved = new Int16Array(ringLen);
+            const start = captureStartRef.current % ringLen;
+            saved.set(ring.subarray(start));
+            saved.set(ring.subarray(0, start), ringLen - start);
+            captureArchiveRef.current.push(saved);
+            archivedSamplesRef.current += saved.length;
+            captureStartRef.current = wc;
+          }
           ring[wc % ringLen] = v;
           wc++;
         }
@@ -404,7 +369,7 @@ export function useAudioRecorder(opts: {
         if (wantRms) {
           const rms = Math.sqrt(sumSq / input.length);
           lastRmsRef.current = rms;
-          if (capturing) optsRef.current.onLevel?.(Math.min(1, rms * 2.5));
+          if (capturingRef.current) optsRef.current.onLevel?.(Math.min(1, rms * 2.5));
         }
       };
 
@@ -446,7 +411,14 @@ export function useAudioRecorder(opts: {
     try {
       await warmingRef.current;
     } catch (err) {
+      // Creation can fail AFTER getUserMedia (AudioContext/node allocation).
+      // Release that stream too, otherwise the microphone remains occupied.
+      streamRef.current?.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
+      if (ctxRef.current) void ctxRef.current.close().catch(() => {});
+      ctxRef.current = null;
+      procRef.current = null;
+      ringRef.current = null;
       throw err;
     } finally {
       warmingRef.current = null;
@@ -454,6 +426,7 @@ export function useAudioRecorder(opts: {
   }, [log]);
 
   const release = useCallback(() => {
+    pipelineEpochRef.current++;
     capturingRef.current = false;
     if (muteTimerRef.current) { clearTimeout(muteTimerRef.current); muteTimerRef.current = null; }
     if (streamRef.current) {
@@ -463,8 +436,11 @@ export function useAudioRecorder(opts: {
     if (sinkRef.current) { try { sinkRef.current.disconnect(); } catch {} sinkRef.current = null; }
     if (sourceRef.current) { try { sourceRef.current.disconnect(); } catch {} sourceRef.current = null; }
     if (streamRef.current) { streamRef.current.getTracks().forEach((t) => t.stop()); streamRef.current = null; }
-    if (ctxRef.current) { try { ctxRef.current.close(); } catch {} ctxRef.current = null; }
+    if (ctxRef.current) { try { void ctxRef.current.close().catch(() => {}); } catch {} ctxRef.current = null; }
     ringRef.current = null;
+    lastTickAtRef.current = 0;
+    captureArchiveRef.current = [];
+    archivedSamplesRef.current = 0;
   }, []);
 
   /** Resolve true as soon as a NEW tick lands (vs `baseline`), else false. */
@@ -472,6 +448,7 @@ export function useAudioRecorder(opts: {
     return new Promise<boolean>((resolve) => {
       const t0 = Date.now();
       const poll = () => {
+        if (!mountedRef.current || suspendedByAppRef.current) { resolve(false); return; }
         if (tickCountRef.current > baseline) { resolve(true); return; }
         if (Date.now() - t0 >= timeoutMs) { resolve(false); return; }
         setTimeout(poll, 40);
@@ -484,28 +461,20 @@ export function useAudioRecorder(opts: {
    * THE single destructive path: tear the whole pipeline down and bring it
    * back up. Serialized (multiple triggers — watchdog, track events,
    * devicechange, system resume, start() — can fire together after a
-   * wake). If a capture was in flight, it continues on the fresh ring: the
-   * stalled portion was never recorded anyway, and re-anchoring
-   * captureStart on the new ring's origin keeps the slice math valid (a
-   * stale absolute index against a reset writeCount would make stop()
-   * compute count<0).
+   * wake). Finalize an active capture before releasing its ring, so a
+   * device failure cannot silently discard the words already received.
    */
   const rebuild = useCallback(async (reason: string): Promise<void> => {
+    if (!mountedRef.current || suspendedByAppRef.current) return;
     if (rebuildingRef.current) return rebuildingRef.current;
     rebuildingRef.current = (async () => {
       const hadPipeline = !!(streamRef.current || ctxRef.current);
-      const wasCapturing = capturingRef.current;
+      if (capturingRef.current) {
+        stopRef.current?.('Microphone interrompu : la dictée reçue avant la réinitialisation a été conservée.');
+      }
       log(hadPipeline ? `rebuild (${reason})` : `warm-up (${reason})`);
       release();
       await buildPipeline();
-      if (wasCapturing && mountedRef.current) {
-        captureStartRef.current = 0; // fresh ring starts at writeCount 0
-        capturingRef.current = true;
-        // The pre-rebuild frames/speculation refer to ring coordinates that
-        // no longer exist (writeCount reset) — and possibly to audio a
-        // healed pipeline must never ship. Start clean on the fresh ring.
-        resetCaptureFrames();
-      }
       if (hadPipeline) {
         rebuildsRef.current++;
         log(`rebuild done (#${rebuildsRef.current})`);
@@ -537,6 +506,7 @@ export function useAudioRecorder(opts: {
    * produce audio.
    */
   const ensureLive = useCallback(async (): Promise<void> => {
+    if (!mountedRef.current || suspendedByAppRef.current) return;
     await ensureWarm();
     if (!healEnabledRef.current) return;         // legacy A/B behaviour
     if (suspendedByAppRef.current) return;       // interpreter owns the mic
@@ -569,6 +539,8 @@ export function useAudioRecorder(opts: {
     document.addEventListener('visibilitychange', onShow);
     return () => {
       mountedRef.current = false;
+      captureEpochRef.current++;
+      startingRef.current = false;
       window.removeEventListener('focus', onShow);
       document.removeEventListener('visibilitychange', onShow);
       release();
@@ -702,7 +674,7 @@ export function useAudioRecorder(opts: {
    * stop() and the speculative fire so both ship byte-identical audio for
    * the same utterance. blob is null when the gate found no speech.
    */
-  const buildClip = useCallback((pcm: Int16Array, sr: number): {
+  const buildClip = useCallback((parts: Int16Array[], sr: number): {
     analysis: SpeechAnalysis;
     blob: Blob | null;
     stats: CaptureStats | null;
@@ -712,19 +684,15 @@ export function useAudioRecorder(opts: {
     // you.") — silence never leaves the machine any more. The clip always
     // includes the 1 s pre-roll, so the adaptive noise floor has real
     // ambience to calibrate against.
-    const analysis = analyzeSpeech(pcm, sr);
+    const sampleCount = parts.reduce((n, part) => n + part.length, 0);
+    const analysis = analyzeSpeechFrames(frameRmsOfParts(parts, sr), sampleCount, sr);
     if (!analysis.hasSpeech) return { analysis, blob: null, stats: null };
     // Trim head/tail silence (with natural margins). Trailing silence is
     // Whisper's other hallucination trigger — a real phrase used to come
     // back with ", Merci." appended when the user paused before pressing
     // stop. Also shrinks the upload.
-    const speechPcm = trimToSpeech(pcm, analysis);
-    const shippedMs = Math.round((speechPcm.length / sr) * 1000);
-    // Downsample toward 16 kHz before encoding — smaller upload, zero quality
-    // loss for Whisper (it resamples to 16 kHz internally anyway).
-    const { data: ds, rate: dsRate } = downsampleToward16k(speechPcm, sr);
-    const wav = encodeWavMono16(ds, dsRate);
-    const blob = new Blob([wav], { type: 'audio/wav' });
+    const shippedMs = Math.round(((analysis.trimEnd - analysis.trimStart) / sr) * 1000);
+    const blob = encodeDictationWav(parts, sr, analysis.trimStart, analysis.trimEnd);
     const stats: CaptureStats = {
       totalMs: analysis.totalMs,
       speechMs: analysis.speechMs,
@@ -738,14 +706,20 @@ export function useAudioRecorder(opts: {
   }, []);
 
   const start = useCallback(async () => {
+    if (capturingRef.current || startingRef.current || suspendedByAppRef.current || !mountedRef.current) return;
+    const epoch = ++captureEpochRef.current;
+    startingRef.current = true;
     try {
       await ensureLive();
+      if (epoch !== captureEpochRef.current || !mountedRef.current || suspendedByAppRef.current) return;
       if (!ringRef.current) throw new Error('Microphone indisponible');
       const prerollSamples = Math.floor(sampleRateRef.current * PREROLL_MS / 1000);
       // Capture from (now − pre-roll), clamped so we never read before the
       // ring's oldest valid sample.
       const oldest = Math.max(0, writeCountRef.current - ringLenRef.current);
-      captureStartRef.current = Math.max(oldest, writeCountRef.current - prerollSamples);
+      captureStartRef.current = Math.max(oldest, consumedUntilRef.current, writeCountRef.current - prerollSamples);
+      captureArchiveRef.current = [];
+      archivedSamplesRef.current = 0;
       resetCaptureFrames();
       captureIdRef.current =
         (typeof crypto !== 'undefined' && (crypto as any).randomUUID)
@@ -753,12 +727,20 @@ export function useAudioRecorder(opts: {
           : `cap-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
       capturingRef.current = true;
     } catch (err: any) {
+      if (epoch !== captureEpochRef.current || !mountedRef.current) return;
       capturingRef.current = false;
       optsRef.current.onError?.(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      if (epoch === captureEpochRef.current) startingRef.current = false;
     }
   }, [ensureLive, resetCaptureFrames]);
 
-  const stop = useCallback(() => {
+  const stop = useCallback((warning?: string) => {
+    captureEpochRef.current++;
+    if (startingRef.current) {
+      startingRef.current = false;
+      optsRef.current.onDrop?.('Enregistrement annulé');
+    }
     if (!capturingRef.current) return;
     capturingRef.current = false;
     // Snapshot the speculation BEFORE the state resets below.
@@ -768,25 +750,33 @@ export function useAudioRecorder(opts: {
     const drop = (reason: string, detail?: string) => {
       log(`drop: ${reason}${detail ? ` (${detail})` : ''}`);
       resetCaptureFrames();
+      captureArchiveRef.current = [];
+      archivedSamplesRef.current = 0;
       optsRef.current.onDrop?.(reason);
     };
     if (!ringRef.current || ringLenRef.current === 0) { drop('Micro indisponible'); return; }
     const endAbs = writeCountRef.current;
-    const requestedStartAbs = captureStartRef.current;
-    const slice = sliceRing(requestedStartAbs, endAbs);
+    consumedUntilRef.current = endAbs;
+    const requestedStartAbs = captureStartRef.current - archivedSamplesRef.current;
+    const slice = sliceRing(captureStartRef.current, endAbs);
+    const parts = captureArchiveRef.current;
+    if (slice) parts.push(slice.pcm);
+    const truncatedSamples = slice ? slice.startAbs - captureStartRef.current : 0;
+    captureArchiveRef.current = [];
+    archivedSamplesRef.current = 0;
     // No slice = the ring never advanced past our start point — a dead
     // pipeline that start()'s liveness check missed (or heal disabled).
     // Never ship: the slice would be stale/garbage audio → hallucinations.
-    if (!slice) {
+    if (!parts.length) {
       drop('Micro muet — aucun audio capturé');
       if (healEnabledRef.current) void rebuild('dead-at-stop').catch(() => {});
       return;
     }
     const sr = sampleRateRef.current;
-    const audioMs = Math.round((slice.pcm.length / sr) * 1000);
+    const audioMs = Math.round(((endAbs - requestedStartAbs - truncatedSamples) / sr) * 1000);
     // Skip trivially short captures (accidental tap / stop-right-after-start).
     if (audioMs < MIN_CLIP_MS) { drop('Enregistrement trop court'); return; }
-    const { analysis, blob, stats } = buildClip(slice.pcm, sr);
+    const { analysis, blob, stats } = buildClip(parts, sr);
     const fmt = (x: number) => x.toFixed(4);
     if (!blob || !stats) {
       drop(
@@ -796,27 +786,24 @@ export function useAudioRecorder(opts: {
       );
       return;
     }
-    // Speculation handshake: valid iff the end of qualified speech hasn't
-    // moved since the speculative clip was built (the user did NOT speak
-    // again between the fire and the stop). Compared in ABSOLUTE ring
-    // samples with a small tolerance for frame-boundary jitter.
+    // Speculation handshake: both trimmed boundaries must match exactly.
     let spec: { id: string } | null = null;
     if (finishedSpec) {
-      const finalEndAbs = slice.startAbs + analysis.lastSpeechEndSample;
-      const tolSamples = Math.round((SPEC_TOL_MS / 1000) * sr);
-      if (Math.abs(finalEndAbs - finishedSpec.endAbs) <= tolSamples) {
+      const finalEndAbs = requestedStartAbs + analysis.lastSpeechEndSample;
+      // Commit only byte-identical PCM: a stable speech end does not prove
+      // the beginning or a quiet final word survived adaptive re-analysis.
+      if (!truncatedSamples && requestedStartAbs + analysis.trimStart === finishedSpec.trimStartAbs &&
+          requestedStartAbs + analysis.trimEnd === finishedSpec.trimEndAbs) {
         spec = { id: finishedSpec.id };
       } else {
-        log(`spec invalid at stop: speech end moved ${finishedSpec.endAbs}→${finalEndAbs}`);
+        log(`spec invalid at stop: trimmed clip changed (speech end ${finishedSpec.endAbs}→${finalEndAbs})`);
       }
     }
     // Ring-overflow detection: sliceRing clamps the start when the capture
     // outgrew the ring — the beginning is GONE. That loss must never be
     // silent (it used to be: first sentences of very long dictations
     // vanished with zero feedback).
-    const truncatedMs = slice.startAbs > requestedStartAbs
-      ? Math.round(((slice.startAbs - requestedStartAbs) / sr) * 1000)
-      : 0;
+    const truncatedMs = Math.round((truncatedSamples / sr) * 1000);
     if (truncatedMs > 0) {
       log(`ship TRUNCATED: capture outgrew the ${RING_SECONDS}s ring — first ${truncatedMs}ms LOST`);
     }
@@ -826,8 +813,9 @@ export function useAudioRecorder(opts: {
       (spec ? ` spec=${spec.id}` : ''),
     );
     resetCaptureFrames();
-    optsRef.current.onStop?.(blob, 'audio/wav', audioMs, { ...stats, spec, truncatedMs });
+    optsRef.current.onStop?.(blob, 'audio/wav', audioMs, { ...stats, spec, truncatedMs, warning });
   }, [rebuild, log, sliceRing, buildClip, resetCaptureFrames]);
+  stopRef.current = stop;
 
   // --- Speculative end-of-utterance checker ------------------------------
   // Every 180 ms while capturing: analyze the incrementally-built frame
@@ -849,7 +837,7 @@ export function useAudioRecorder(opts: {
       // Long-capture cap: past SPEC_MAX_CLIP_MS every fire would upload the
       // ever-growing whole clip for a shrinking benefit — stop speculating,
       // the classic path at stop() handles it.
-      const capturedMs = ((writeCountRef.current - captureStartRef.current) / Math.max(1, sampleRateRef.current)) * 1000;
+      const capturedMs = ((archivedSamplesRef.current + writeCountRef.current - captureStartRef.current) / Math.max(1, sampleRateRef.current)) * 1000;
       if (capturedMs > SPEC_MAX_CLIP_MS) return;
       const res = analyzeFrameSeries(fa.rms);
       if (!res.hasSpeech || res.lastSpeechFrame < 0) return;
@@ -865,12 +853,17 @@ export function useAudioRecorder(opts: {
         const sliceEnd = Math.min(writeCountRef.current, endAbsGuess + Math.round(sr * 0.5));
         const slice = sliceRing(captureStartRef.current, sliceEnd);
         if (!slice) return;
-        const { analysis, blob, stats } = buildClip(slice.pcm, sr);
+        const { analysis, blob, stats } = buildClip([slice.pcm], sr);
         if (!blob || !stats) return;
         const specEndAbs = slice.startAbs + analysis.lastSpeechEndSample;
         if (lastSpecRef.current && Math.abs(lastSpecRef.current.endAbs - specEndAbs) <= dedupeSamples) return;
         const specId = `${captureIdRef.current}#${++specSeqRef.current}`;
-        lastSpecRef.current = { id: specId, endAbs: specEndAbs, firedAt: Date.now() };
+        lastSpecRef.current = {
+          id: specId, endAbs: specEndAbs,
+          trimStartAbs: slice.startAbs + analysis.trimStart,
+          trimEndAbs: slice.startAbs + analysis.trimEnd,
+          firedAt: Date.now(),
+        };
         log(
           `spec fire ${specId} trailing=${res.trailingSilenceMs}ms ` +
           `shipped=${stats.shippedMs}ms speech=${stats.speechMs}ms`,
@@ -894,13 +887,22 @@ export function useAudioRecorder(opts: {
   // dormant meanwhile — an app-suspended context is NOT a zombie.
   const suspend = useCallback(() => {
     suspendedByAppRef.current = true;
+    captureEpochRef.current++;
+    startingRef.current = false;
     const ctx = ctxRef.current;
-    if (ctx && ctx.state === 'running') { try { void ctx.suspend(); } catch { /* ignore */ } }
+    if (ctx && ctx.state === 'running') { try { void ctx.suspend().catch(() => {}); } catch { /* ignore */ } }
   }, []);
   const resume = useCallback(() => {
+    if (suspendedByAppRef.current && !capturingRef.current) {
+      // Pre-roll before an interpreter session is stale, even if the same
+      // AudioContext resumes successfully. Only new samples may be reused.
+      writeCountRef.current = 0;
+      consumedUntilRef.current = 0;
+      lastTickAtRef.current = 0;
+    }
     suspendedByAppRef.current = false;
     const ctx = ctxRef.current;
-    if (ctx && ctx.state === 'suspended') { try { void ctx.resume(); } catch { /* ignore */ } }
+    if (ctx && ctx.state === 'suspended') { try { void ctx.resume().catch(() => {}); } catch { /* ignore */ } }
     // The device may have died WHILE we were suspended (sleep during an
     // interpreter session) — verify and heal in the background.
     if (healEnabledRef.current) {
@@ -957,6 +959,17 @@ export function useAudioRecorder(opts: {
           try { streamRef.current?.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
         }
         return mode;
+      },
+      // Accelerated PCM regression input, available only in explicit audit
+      // mode. Exercise the real ring/archive callback without waiting hours.
+      feedPcm: (samples: Float32Array) => {
+        if (!capturingRef.current || !(samples instanceof Float32Array) ||
+            samples.length > sampleRateRef.current * 5) {
+          throw new Error('Audit PCM requires an active capture and at most five seconds per block');
+        }
+        procRef.current?.onaudioprocess?.call(procRef.current, {
+          inputBuffer: { getChannelData: () => samples },
+        } as unknown as AudioProcessingEvent);
       },
     };
     return () => { try { delete (window as any).__parlysAudioAudit; } catch { /* ignore */ } };

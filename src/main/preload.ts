@@ -63,6 +63,8 @@ const IPC = {
 } as const;
 
 const api = {
+  beginDictation: (): boolean => ipcRenderer.sendSync('parlys:beginDictation'),
+  finishDictation: (recoveryAvailable: boolean): void => ipcRenderer.send('parlys:finishDictation', recoveryAvailable),
   getSettings: (): Promise<Settings> => ipcRenderer.invoke(IPC.GET_SETTINGS),
   setSettings: (patch: Partial<Settings>): Promise<Settings> =>
     ipcRenderer.invoke(IPC.SET_SETTINGS, patch),

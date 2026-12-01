@@ -93,12 +93,14 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
   const rafRef = useRef<number | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const mimeRef = useRef<string>('audio/webm');
+  const phrasesRef = useRef(new WeakMap<MediaRecorder, { chunks: Blob[]; mime: string; ship: boolean }>());
+  const sessionRef = useRef(0);
+  const startingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const dispatchTailRef = useRef<Promise<void>>(Promise.resolve());
   const phraseStartAtRef = useRef<number>(0);
   const silenceSinceRef = useRef<number>(0);
   const activeRef = useRef<boolean>(false);
-  const stoppingForShipRef = useRef<boolean>(false);
   // 'idle' = no recorder; 'preroll' = recorder open, awaiting hard confirm;
   // 'speaking' = confirmed phrase in progress.
   const phraseStateRef = useRef<'idle' | 'preroll' | 'speaking'>('idle');
@@ -139,26 +141,29 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
       // Too short — drop and start fresh next time speech is detected.
       try { rec.stop(); } catch { /* ignore */ }
       recorderRef.current = null;
-      chunksRef.current = [];
       phraseStateRef.current = 'idle';
       return;
     }
-    stoppingForShipRef.current = true;
+    phrasesRef.current.get(rec)!.ship = true;
     // Flush encoder so the tail of the phrase isn't dropped between the
     // last 100 ms timeslice and stop().
     try { rec.requestData(); } catch { /* ignore */ }
     try { rec.stop(); } catch { /* ignore */ }
+    recorderRef.current = null;
     phraseStateRef.current = 'idle';
   }, []);
 
-  const shipBlob = useCallback(async (blob: Blob, mimeType: string) => {
+  const shipBlob = useCallback(async (blob: Blob, mimeType: string, session: number) => {
+    if (!mountedRef.current || session !== sessionRef.current) return;
+    const sourceLang = optsRef.current.sourceLang();
+    const targetLang = optsRef.current.targetLang();
     const requestId = `intc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const queue = queueRef.current!;
     // Master mute — if the user disabled spoken output, we still ship
     // the phrase (translate + onPhraseDone text) but we DO NOT build a
     // player. No MediaSource is opened, no chunks are consumed, and
     // the main process won't send any either. Saves work on both sides.
-    const speakOn = optsRef.current.speakEnabled ? optsRef.current.speakEnabled() : true;
+    const speakOn = activeRef.current && (optsRef.current.speakEnabled ? optsRef.current.speakEnabled() : true);
     let player: InterpretPlayer | null = null;
     if (speakOn) {
       // Build the player in "held" mode — it will buffer MP3 chunks
@@ -178,15 +183,22 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
     }
     optsRef.current.onPhraseStart?.({ requestId });
     try {
-      const audioBase64 = await blobToBase64(blob);
-      const api = (window as any).parlys;
-      const res = await api.interpret({
-        requestId,
-        audioBase64,
-        mimeType,
-        sourceLang: optsRef.current.sourceLang(),
-        targetLang: optsRef.current.targetLang(),
+      // Preserve phrase order through asynchronous FileReader conversions.
+      // Only serialize dispatch; main owns the FIFO of network requests.
+      const dispatched = dispatchTailRef.current.then(async () => {
+        if (!mountedRef.current || session !== sessionRef.current) return null;
+        const audioBase64 = await blobToBase64(blob);
+        if (!mountedRef.current || session !== sessionRef.current) return null;
+        const api = (window as any).parlys;
+        return { response: api.interpret({
+          requestId, audioBase64, mimeType, sourceLang, targetLang, continuous: true,
+        }) as Promise<InterpretResponse> };
       });
+      dispatchTailRef.current = dispatched.then(() => {}, () => {});
+      const request = await dispatched;
+      if (!request) return;
+      const res = await request.response;
+      if (!mountedRef.current || session !== sessionRef.current) return;
       optsRef.current.onPhraseDone?.(res);
       if (!res.ok) {
         // Surface error, tear down this player and advance the queue
@@ -195,6 +207,7 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
         if (player) { player.dispose(); queue.advance(player); }
       }
     } catch (err: any) {
+      if (!mountedRef.current || session !== sessionRef.current) return;
       optsRef.current.onError?.(err instanceof Error ? err : new Error(String(err)));
       if (player) { player.dispose(); queue.advance(player); }
     }
@@ -213,25 +226,24 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
     for (const c of candidates) {
       if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(c)) { mime = c; break; }
     }
-    mimeRef.current = mime || 'audio/webm';
     const rec = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 128000 } : undefined);
-    chunksRef.current = [];
+    const session = sessionRef.current;
+    const phrase = { chunks: [] as Blob[], mime: mime || rec.mimeType || 'audio/webm', ship: false };
+    phrasesRef.current.set(rec, phrase);
     rec.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
+      if (e.data && e.data.size > 0) phrase.chunks.push(e.data);
     };
     rec.onstop = () => {
-      const type = mimeRef.current.split(';')[0] || 'audio/webm';
-      const blob = new Blob(chunksRef.current, { type });
-      chunksRef.current = [];
-      recorderRef.current = null;
+      const type = phrase.mime.split(';')[0] || 'audio/webm';
+      const blob = new Blob(phrase.chunks, { type });
+      phrase.chunks.length = 0;
+      if (recorderRef.current === rec) recorderRef.current = null;
       // Don't build a player / ship after the hook was torn down (stop()
       // sets activeRef=false). A late onstop firing post-unmount would
       // otherwise spawn an InterpretPlayer/MediaSource on a dead component.
-      if (stoppingForShipRef.current && blob.size > 1000 && activeRef.current) {
-        stoppingForShipRef.current = false;
-        shipBlob(blob, type);
+      if (phrase.ship && blob.size > 0 && mountedRef.current && session === sessionRef.current) {
+        void shipBlob(blob, type, session);
       }
-      stoppingForShipRef.current = false;
     };
     recorderRef.current = rec;
     phraseStartAtRef.current = Date.now();
@@ -240,7 +252,9 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
   }, [shipBlob]);
 
   const start = useCallback(async () => {
-    if (activeRef.current) return;
+    if (activeRef.current || startingRef.current || !mountedRef.current) return;
+    const session = ++sessionRef.current;
+    startingRef.current = true;
     // Acquire the mic BEFORE flipping activeRef. If getUserMedia throws
     // (permission denied / no device), activeRef must stay false — otherwise
     // the next click hits the `if (activeRef.current) return` guard and
@@ -258,12 +272,19 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
         },
       });
     } catch (err) {
+      if (!mountedRef.current || session !== sessionRef.current || !startingRef.current) return;
+      startingRef.current = false;
       activeRef.current = false;
       throw err; // surfaced by MainView.toggle()'s catch
     }
+    if (!mountedRef.current || session !== sessionRef.current || !startingRef.current) {
+      stream.getTracks().forEach((t) => t.stop()); return;
+    }
+    startingRef.current = false;
     activeRef.current = true;
     streamRef.current = stream;
 
+    try {
     const ctx = new AudioContext();
     ctxRef.current = ctx;
     const src = ctx.createMediaStreamSource(stream);
@@ -272,14 +293,16 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
     analyser.smoothingTimeConstant = 0.3;
     src.connect(analyser);
     analyserRef.current = analyser;
+    if (ctx.state === 'suspended') await ctx.resume();
+    if (!mountedRef.current || session !== sessionRef.current || !activeRef.current) return;
 
-    const buf = new Uint8Array(analyser.fftSize);
+    const buf = new Float32Array(analyser.fftSize);
     const tick = () => {
       if (!activeRef.current || !analyserRef.current) return;
-      analyserRef.current.getByteTimeDomainData(buf);
+      analyserRef.current.getFloatTimeDomainData(buf);
       let sum = 0;
       for (let i = 0; i < buf.length; i++) {
-        const v = (buf[i] - 128) / 128;
+        const v = buf[i];
         sum += v * v;
       }
       const rms = Math.sqrt(sum / buf.length);
@@ -295,7 +318,7 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
         if (rms > SPEAK_SOFT_RMS) {
           openRecorder();
           prerollOpenedAtRef.current = now;
-          phraseStateRef.current = 'preroll';
+          phraseStateRef.current = rms > SPEAK_HARD_RMS ? 'speaking' : 'preroll';
         }
       } else if (state === 'preroll') {
         if (rms > SPEAK_HARD_RMS) {
@@ -305,10 +328,8 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
           silenceSinceRef.current = 0;
         } else if (now - prerollOpenedAtRef.current > CONFIRM_WINDOW_MS) {
           // No confirmed speech — discard silently. NOT shipped.
-          stoppingForShipRef.current = false;
           try { rec!.stop(); } catch { /* ignore */ }
           recorderRef.current = null;
-          chunksRef.current = [];
           phraseStateRef.current = 'idle';
         }
       } else {
@@ -329,9 +350,20 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
       rafRef.current = requestAnimationFrame(tick);
     };
     tick();
+    } catch (err) {
+      if (!mountedRef.current || session !== sessionRef.current || !activeRef.current) return;
+      activeRef.current = false;
+      stream.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+      try { void ctxRef.current?.close().catch(() => {}); } catch { /* ignore */ }
+      ctxRef.current = null;
+      analyserRef.current = null;
+      throw err;
+    }
   }, [openRecorder, shipCurrentPhrase]);
 
   const stop = useCallback(() => {
+    startingRef.current = false;
     activeRef.current = false;
     if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = null; }
     // Ship any CONFIRMED phrase still in progress so the user doesn't lose audio.
@@ -342,7 +374,7 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
       if (phraseStateRef.current === 'speaking') {
         const phraseMs = Date.now() - phraseStartAtRef.current;
         if (phraseMs >= MIN_PHRASE_MS) {
-          stoppingForShipRef.current = true;
+          phrasesRef.current.get(rec)!.ship = true;
           try { rec.requestData(); } catch { /* ignore */ }
         }
       }
@@ -357,7 +389,7 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
       streamRef.current = null;
     }
     if (ctxRef.current) {
-      try { ctxRef.current.close(); } catch { /* ignore */ }
+      try { void ctxRef.current.close().catch(() => {}); } catch { /* ignore */ }
       ctxRef.current = null;
     }
     analyserRef.current = null;
@@ -368,7 +400,10 @@ export function useContinuousInterpreter(opts: ContinuousInterpreterOptions): Co
   }, []);
 
   // Tidy up on unmount.
-  useEffect(() => () => stop(), [stop]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; sessionRef.current++; stop(); };
+  }, [stop]);
 
   const isActive = useCallback(() => activeRef.current, []);
 

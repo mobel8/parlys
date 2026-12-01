@@ -144,7 +144,7 @@ const DEFAULTS: Required<SpeechGateOptions> = {
   minSpeechMs: 180,
   minRunFrames: 4,      // ≥120 ms sustained — any real word qualifies
   boundaryRunFrames: 2, // ≥60 ms to move a boundary — kills isolated clicks
-  absMinRms: 0.009,     // ≈ -41 dBFS; normal speech on a 100%-gain mic is 0.05+
+  absMinRms: 0.002,     // Quiet speech on a low-gain mic can peak below -42 dBFS.
   noiseMult: 2.5,
   adaptiveCap: 0.045,
   leadMs: 250,
@@ -190,25 +190,39 @@ export function analyzeFrameSeries(
   // Pass 1: raw classification + run bookkeeping.
   let speechFrames = 0;
   let longestRunFrames = 0;
-  let run = 0;
   // Qualified intervals: runs of ≥ boundaryRunFrames raw speech frames.
   const intervals: Array<[number, number]> = [];
   let runStart = -1;
   const closeRun = (endExclusive: number) => {
-    if (runStart >= 0 && endExclusive - runStart >= o.boundaryRunFrames) {
-      intervals.push([runStart, endExclusive]);
+    if (runStart < 0) return;
+    const frames = endExclusive - runStart;
+    // Below the former floor, require a varying envelope within the run.
+    // A quiet, steady fan switching on after silence also exceeds the
+    // adaptive floor, but its onset/offset alone must not qualify it.
+    let peak = 0;
+    let interiorMin = Infinity;
+    let interiorMax = 0;
+    for (let i = runStart; i < endExclusive; i++) {
+      peak = Math.max(peak, frameRms[i]);
+      if (i > runStart && i < endExclusive - 1) {
+        interiorMin = Math.min(interiorMin, frameRms[i]);
+        interiorMax = Math.max(interiorMax, frameRms[i]);
+      }
+    }
+    if (peak >= 0.009 || interiorMax > 1.25 * interiorMin) {
+      speechFrames += frames;
+      longestRunFrames = Math.max(longestRunFrames, frames);
+      if (frames >= o.boundaryRunFrames) {
+        intervals.push([runStart, endExclusive]);
+      }
     }
     runStart = -1;
   };
   for (let f = 0; f < frameCount; f++) {
     if (frameRms[f] > threshold) {
-      speechFrames++;
-      run++;
-      if (run > longestRunFrames) longestRunFrames = run;
       if (runStart === -1) runStart = f;
     } else {
       closeRun(f);
-      run = 0;
     }
   }
   closeRun(frameCount);
@@ -253,17 +267,34 @@ export function frameRmsOf(
   sampleRate: number,
   frameMs: number = DEFAULTS.frameMs,
 ): Float64Array {
+  return frameRmsOfParts([pcm], sampleRate, frameMs);
+}
+
+/** Compute consecutive frame energies without joining a long PCM recording. */
+export function frameRmsOfParts(
+  parts: readonly Int16Array[],
+  sampleRate: number,
+  frameMs: number = DEFAULTS.frameMs,
+): Float64Array {
   const frameLen = Math.max(1, Math.round((sampleRate * frameMs) / 1000));
-  const frameCount = Math.floor(pcm.length / frameLen);
-  const rms = new Float64Array(frameCount);
-  for (let f = 0; f < frameCount; f++) {
-    const base = f * frameLen;
-    let sumSq = 0;
-    for (let i = 0; i < frameLen; i++) {
-      const v = pcm[base + i] / 32768;
-      sumSq += v * v;
+  const sampleCount = parts.reduce((n, part) => n + part.length, 0);
+  const rms = new Float64Array(Math.floor(sampleCount / frameLen));
+  let frame = 0, filled = 0, sumSq = 0;
+  for (const part of parts) {
+    for (let i = 0; i < part.length;) {
+      const count = Math.min(frameLen - filled, part.length - i);
+      const end = i + count;
+      for (; i < end; i++) {
+        const v = part[i] / 32768;
+        sumSq += v * v;
+      }
+      filled += count;
+      if (filled === frameLen) {
+        rms[frame++] = Math.sqrt(sumSq / frameLen);
+        filled = 0;
+        sumSq = 0;
+      }
     }
-    rms[f] = Math.sqrt(sumSq / frameLen);
   }
   return rms;
 }
@@ -277,16 +308,25 @@ export function analyzeSpeech(
   sampleRate: number,
   opts?: SpeechGateOptions,
 ): SpeechAnalysis {
+  return analyzeSpeechFrames(frameRmsOf(pcm, sampleRate, opts?.frameMs), pcm.length, sampleRate, opts);
+}
+
+/** Analyze consecutive complete frames, retaining any partial PCM tail when trimming. */
+export function analyzeSpeechFrames(
+  rms: ArrayLike<number>,
+  sampleCount: number,
+  sampleRate: number,
+  opts?: SpeechGateOptions,
+): SpeechAnalysis {
   const o = { ...DEFAULTS, ...(opts || {}) };
-  const totalMs = Math.round((pcm.length / sampleRate) * 1000);
+  const totalMs = Math.round((sampleCount / sampleRate) * 1000);
   const frameLen = Math.max(1, Math.round((sampleRate * o.frameMs) / 1000));
-  const rms = frameRmsOf(pcm, sampleRate, o.frameMs);
   const fs = analyzeFrameSeries(rms, opts);
 
   const empty: SpeechAnalysis = {
     hasSpeech: false, speechMs: fs.speechMs, longestRunFrames: fs.longestRunFrames,
     totalMs, noiseFloor: fs.noiseFloor, peakRms: fs.peakRms, threshold: fs.threshold,
-    trimStart: 0, trimEnd: pcm.length,
+    trimStart: 0, trimEnd: sampleCount,
     firstSpeechSample: -1, lastSpeechEndSample: -1, speechIntervalsMs: [],
   };
   if (!fs.hasSpeech || fs.firstSpeechFrame === -1) return empty;
@@ -307,7 +347,7 @@ export function analyzeSpeech(
     trimStart: startFrame * frameLen,
     // If the tail margin reaches the last full frame, keep the ragged
     // remainder samples too (never cut real audio for a rounding artefact).
-    trimEnd: endFrame >= fs.frameCount ? pcm.length : endFrame * frameLen,
+    trimEnd: endFrame >= fs.frameCount ? sampleCount : endFrame * frameLen,
     firstSpeechSample: fs.firstSpeechFrame * frameLen,
     lastSpeechEndSample: (fs.lastSpeechFrame + 1) * frameLen,
     speechIntervalsMs: fs.intervalsFrames.map(([a, b]) => [a * o.frameMs, b * o.frameMs]),

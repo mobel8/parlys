@@ -14,10 +14,14 @@
  * TypeScript types (and electron-store's merge) are for.
  */
 
-import { Settings, TranscribeRequest, TranscribeCommitRequest, InterpretRequest } from '../../shared/types';
+import { Settings, TranscribeRequest, TranscribeCommitRequest, InterpretRequest, MAX_DICTATION_WAV_BYTES } from '../../shared/types';
 
 /** Upper bound on how big an audio payload we accept in a single IPC call. */
 const MAX_AUDIO_BASE64_LEN = 32 * 1024 * 1024; // ~24 MB decoded, enough for long dictations
+/** Upper bound on an arbitrary text payload (e.g. clipboard text). */
+// Long dictations are partitioned into bounded provider uploads in the main process.
+const MAX_DICTATION_BASE64_LEN = 4 * Math.ceil(MAX_DICTATION_WAV_BYTES / 3);
+const MAX_DICTATION_MS = 24 * 60 * 60 * 1000;
 /** Upper bound on an arbitrary text payload (e.g. clipboard text). */
 const MAX_TEXT_LEN = 256 * 1024; // 256 kB
 /** Upper bound on API keys / free-form settings strings. */
@@ -98,7 +102,7 @@ export function validateTranscribeRequest(x: unknown): TranscribeRequest | null 
   if (!isObject(x)) return null;
   const audioBase64 = x.audioBase64;
   if (!isString(audioBase64) || audioBase64.length === 0) return null;
-  if (audioBase64.length > MAX_AUDIO_BASE64_LEN) return null;
+  if (audioBase64.length > MAX_DICTATION_BASE64_LEN) return null;
   // Rough sanity check: base64 alphabet only.
   if (!/^[A-Za-z0-9+/=\s]+$/.test(audioBase64)) return null;
   const mimeType = isString(x.mimeType) ? x.mimeType.slice(0, 64) : 'audio/webm';
@@ -113,7 +117,7 @@ export function validateTranscribeRequest(x: unknown): TranscribeRequest | null 
   // Optional client-side audio stats (diagnostics + history). Clamped to a
   // plausible dictation range; anything malformed is simply dropped.
   const clampMs = (v: unknown): number | undefined =>
-    isNumber(v) ? Math.max(0, Math.min(600_000, Math.round(v))) : undefined;
+    isNumber(v) ? Math.max(0, Math.min(MAX_DICTATION_MS, Math.round(v))) : undefined;
   const audioMs = clampMs(x.audioMs);
   const speechMs = clampMs(x.speechMs);
   // Optional client speech geometry (speech-gate) — bounded list of
@@ -123,16 +127,22 @@ export function validateTranscribeRequest(x: unknown): TranscribeRequest | null 
   let speech: TranscribeRequest['speech'];
   if (isObject(x.speech)) {
     const sp = x.speech as Record<string, unknown>;
-    const endMs = clampMs(sp.endMs);
-    const startMs = clampMs(sp.startMs);
+    // Never clamp acoustic timestamps: changing their timeline can delete
+    // real words in the server-side silence filter. Ignore malformed metadata.
+    const speechTime = (v: unknown): number | undefined =>
+      isNumber(v) && v >= 0 && v <= MAX_DICTATION_MS ? v : undefined;
+    const endMs = speechTime(sp.endMs);
+    const startMs = speechTime(sp.startMs);
     if (endMs !== undefined && startMs !== undefined && Array.isArray(sp.intervalsMs)
-      && sp.intervalsMs.length <= 400) {
+      && endMs > startMs && sp.intervalsMs.length <= 20_000) {
       const intervalsMs: Array<[number, number]> = [];
       for (const iv of sp.intervalsMs) {
         if (!Array.isArray(iv) || iv.length !== 2) { intervalsMs.length = 0; break; }
-        const a = clampMs(iv[0]);
-        const b = clampMs(iv[1]);
-        if (a === undefined || b === undefined || b <= a) { intervalsMs.length = 0; break; }
+        const a = speechTime(iv[0]);
+        const b = speechTime(iv[1]);
+        const previous = intervalsMs[intervalsMs.length - 1];
+        if (a === undefined || b === undefined || b <= a || a < startMs || b > endMs
+          || (previous && a < previous[1])) { intervalsMs.length = 0; break; }
         intervalsMs.push([a, b]);
       }
       if (intervalsMs.length > 0) speech = { intervalsMs, endMs, startMs };
@@ -174,7 +184,8 @@ export function validateInterpretRequest(x: unknown): InterpretRequest | null {
   const targetLang = clampString(x.targetLang, 16) || '';
   if (!targetLang) return null;
   const sourceLang = clampString(x.sourceLang, 16);
-  return { requestId, audioBase64, mimeType, sourceLang, targetLang };
+  const continuous = x.continuous === true;
+  return { requestId, audioBase64, mimeType, sourceLang, targetLang, continuous };
 }
 
 /** Clamp an arbitrary text string (clipboard / injection). */

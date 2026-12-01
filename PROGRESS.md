@@ -1,5 +1,54 @@
 # Parlys — Suivi de Progression
 
+## 23 novembre 2026 — audit des dictées et livraison Windows 1.10.7
+
+Le raccourci du Bureau lance Electron avec `D:\voiceink\dist\main\index.js`. Le projet source et la version du Bureau partagent donc la même compilation. Le profil en service utilise le français, le mode brut, Whisper Large V3 Turbo et le collage Windows. L’audit couvre la capture et le volume, le découpage, les réponses du service distant, l’assemblage du texte, l’historique, la récupération en cas d’échec, la fenêtre et l’insertion dans l’application cible.
+
+À 19 h 08, le raccourci a relancé la version 1.10.7, processus 7860. Windows a confirmé que la pastille répondait et que son bouton « Démarrer la dictée » était actif. Les empreintes SHA-256 des réglages et de l’historique concordaient avant et après la relance. L’installateur Windows x64 pèse 110 467 911 octets. Son empreinte SHA-512 correspond au manifeste de livraison. [Contrôle du Bureau](_audit/desktop-20261123.json) · [Contrôle de l’installateur](_audit/installer-20261123.json).
+
+### Défauts reproduits et corrections
+
+- **Voix faible.** Avec une phrase de 9,40 s atténuée à 3 % de son amplitude, l’ancien seuil rejetait toute la prise avant envoi. Le nouveau seuil tient compte du bruit de fond. Pour les sons faibles, il vérifie aussi la variation du niveau pour écarter un ronronnement stable. Groq a restitué les 16 mots. Sur 165,59 s au même gain, il a rendu 26 phrases sur 26, avec quatre erreurs lexicales sur 288 mots.
+- **Dictée longue.** Le code de départ archivait déjà le début des prises, mais il devait reconstituer un grand tableau audio à l’arrêt. Le nouveau chemin traite des blocs de 60 s, garde l’alignement des échantillons et demande une capture à 16 kHz. Le moteur réécoute les blocs concernés quand les mots horodatés se contredisent à un raccord. Les envois coordonnent leur attente quand Groq limite le débit. Un échec final laisse une commande pour sauvegarder le WAV dans les deux interfaces, avant de quitter la vue ou de lancer une nouvelle prise.
+- **Durée de vie de la fenêtre.** Une reconstruction de la pastille pouvait détruire le renderer qui possédait le micro. La capture et la transcription gardent la fenêtre en vie pendant une demande de changement d’affichage ou de réparation graphique. L’essai a aussi vérifié qu’un WAV de récupération restait accessible après un échec.
+- **Insertion.** Un envoi de 10 000 caractères par simulation de frappe bloquait la lecture de la fenêtre cible pendant le test initial. Les longues séries de touches sont désormais espacées. Dans une fenêtre de saisie Windows isolée, les deux modes ont transmis exactement 540, 1 000 et 10 000 caractères. Sur 10 000 caractères, le collage a pris 159 ms et la frappe 17,7 s.
+
+### Mesures sur la version livrée
+
+| Essai | Résultat |
+| --- | --- |
+| 13 min 47,95 s de français synthétique, transcription Groq réelle | 130 phrases sur 130 dans l’ordre, 1,25 % d’erreurs lexicales, 42 morceaux, 122,85 s de traitement |
+| 2 min 45,59 s avec un bruit de fond continu | 26 phrases sur 26, 2,08 % d’erreurs lexicales |
+| Trois lecteurs francophones du corpus public Multilingual LibriSpeech, 181,49 s | Avant correction, neuf requêtes réussies puis échec du raccord et aucun texte livré. Après correction, 443 mots rendus pour 457 attendus, quatre derniers mots exacts, 55 éditions lexicales (12,04 %) |
+| 901 s de PCM accéléré dans le vrai enregistreur Electron, service vocal simulé | Plus de 28,8 Mo de WAV parvenus au moteur et durée complète dans l’historique |
+| Application Windows empaquetée, micro simulé, vrai service Groq | Les 16 mots français jusqu’à « À bientôt » figurent dans l’historique. Deux accents de majuscule diffèrent |
+| Suite automatisée | 64 tests déclarés par le lanceur Node, zéro échec. Les essais Windows, Electron et Groq ci-dessus ont été exécutés séparément |
+
+Le taux d’erreur lexicale compte les insertions, substitutions et suppressions de mots par rapport au texte attendu après normalisation. Sur l’essai long, les numéros de phrases et leurs contenus ont été contrôlés dans l’ordre, avec une tolérance d’un mot différent par contenu de phrase. Le texte attendu répète cinq fois une séquence de 26 phrases. Les essais utilisent des voix de synthèse et de lecture. Le taux d’erreur de la voix de l’utilisateur sur son micro reste à mesurer. Une prise ne peut pas récupérer le son émis pendant une déconnexion physique du micro. Le transport d’une dictée accepte jusqu’à 192 Mio de WAV, soit environ 1 h 45 à 16 kHz mono. Au-delà, l’interface propose de sauvegarder le fichier.
+
+**Preuves locales.** [Dictée longue et fond continu](_audit-transcription/long-dictation-2026-11-23.json) · [Voix atténuée](_audit-transcription/benchmark-whisper-large-v3-turbo-quiet-20261123.json) · [Lecture avant correction](_audit-transcription/mls-pre-whisper-large-v3-turbo-20261123.json) · [Lecture après correction](_audit-transcription/mls-post-whisper-large-v3-turbo-20261123.json) · [Insertion Windows](_audit/insertion-windows-20261123.json) · [Sortie des tests](_audit/tests-final-20261123.log) · [Essai de l’application empaquetée](_audit/packaged-live-20261123.log) · [Empreintes des fichiers compilés et empaquetés](_audit/packaged-files-20261123.json).
+
+## Session du 21 octobre 2026 — audit Electron et fidélité
+
+Audit terminé, détails et preuves dans `tasks/todo.md`. Intégrité Electron
+33.4.11 confirmée (73 fichiers) mais version obsolète ; remplacement 43.8.3
+installé après fermeture volontaire de l'application. Anciennes dépendances
+conservées dans `_audit/node_modules-before-1792597919591`.
+Corrections capture, annulation, longue dictée, filtres destructeurs, erreurs
+réseau, langues, spéculation et historique. Essais Groq synthétiques :
+0 erreur lexicale normalisée sur 16, 84 et 288 mots après correction ; la
+dernière fixture présentait 16 erreurs avant segmentation sur pauses.
+Build et suite globale de régressions réussis. Insertion partielle/focus et
+file FIFO d'interprétation corrigés et testés. Essai Electron43 + capture
+Chromium synthétique + vrai Groq + historique : mots conservés, 511 ms après
+capture. Build, 52 tests et smoke test réussis avec les dépendances installées.
+Parlys relancé depuis le runtime habituel : version 43.8.3, PID 10332,
+fenêtre réactive, profil utilisateur habituel et pipeline audio actif.
+Huit alertes npm modérées restent dans les outils de packaging (zéro en
+production) ; aucune correction compatible validée pendant cet audit.
+Les essais de fidélité utilisent une voix synthétique ; aucune garantie de
+zéro erreur sur tout micro ou toute voix n'est déduite de ces résultats.
+
 > **INSTRUCTION:** Ce fichier doit être mis à jour à chaque session de développement.
 > Il sert de mémoire persistante pour que tout assistant IA (Cascade, Claude Code, etc.)
 > puisse reprendre le travail là où il s'est arrêté.

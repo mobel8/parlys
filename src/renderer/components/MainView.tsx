@@ -2,13 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { Mic, Square, Loader2, Copy, Check, ClipboardPaste, AlertCircle, Zap, Key, ArrowRight, Languages, Globe, Volume2, VolumeX, Radio } from 'lucide-react';
 import { useStore } from '../stores/useStore';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
+import { useRecoveryAudio } from '../hooks/useRecoveryAudio';
 import { useContinuousInterpreter } from '../hooks/useContinuousInterpreter';
 import { MODE_LABELS, SUPPORTED_LANGUAGES, TRANSLATE_TARGETS, INTERPRETER_LANGUAGES } from '../lib/constants';
 import { Mode } from '../../shared/types';
 import { InterpretPlayer } from '../lib/interpret-player';
 import { ListenerPanel } from './ListenerPanel';
 import { VoiceQuickPopover } from './VoiceQuickPopover';
-import { blobToBase64 } from '../lib/blob';
+import { blobToBase64, dictationToBase64 } from '../lib/blob';
 import { useT } from '../lib/i18n';
 
 export function MainView() {
@@ -26,6 +27,7 @@ export function MainView() {
   const hasKey = !!settings.groqApiKey;
 
   const [copied, setCopied] = useState(false);
+  const { recoveryUrl, retainAudio, clearAudio } = useRecoveryAudio();
   // Non-blocking warning surfaced as a dismissible badge (distinct from
   // lastError which flips the whole UI to the 'error' state). Used for soft
   // degradations: TTS voice failed, LLM mode/translation silently fell back,
@@ -55,6 +57,8 @@ export function MainView() {
   // Speculative transcription bookkeeping (classic dictation only): id of
   // the last speculative request actually DISPATCHED to main.
   const dispatchedSpecRef = useRef<string | null>(null);
+  const dictationEpochRef = useRef(0);
+  useEffect(() => () => { dictationEpochRef.current++; }, []);
 
   const recorder = useAudioRecorder({
     onLevel: (rms) => setAudioLevel(rms),
@@ -63,8 +67,10 @@ export function MainView() {
     speculative: settings.speculativeStt !== false && !settings.interpreterEnabled,
     onSpeculativeReady: async (blob, mimeType, _audioMs, stats, specId) => {
       if (settings.interpreterEnabled) return;
+      const epoch = dictationEpochRef.current;
       try {
-        const audioBase64 = await blobToBase64(blob);
+        const audioBase64 = await dictationToBase64(blob);
+        if (epoch !== dictationEpochRef.current) return;
         dispatchedSpecRef.current = specId;
         void window.parlys.transcribe({
           audioBase64,
@@ -81,6 +87,7 @@ export function MainView() {
       } catch { /* base64 failed — classic path at stop */ }
     },
     onStop: async (blob, mimeType, audioMs, stats) => {
+      dictationEpochRef.current++;
       setRecState('processing');
       setAudioLevel(0);
       const t0 = Date.now();
@@ -118,13 +125,15 @@ export function MainView() {
           });
           setLastLatencyMs(Date.now() - t0);
           if (!res.ok) {
+            retainAudio(blob);
             setLastError(res.error || 'Erreur inconnue');
-            setRecState('error');
+            setRecState('error', true);
             return;
           }
           setLastTranscript(`${res.rawText}\n\n→ ${res.translatedText}`);
           setRecState('idle');
           setLastError('');
+          setLastWarning(stats?.warning || '');
           if (typeof res.ttfbMs === 'number') setLastTtfbMs(res.ttfbMs);
           loadHistory();
           return;
@@ -142,7 +151,7 @@ export function MainView() {
           } catch { /* classic below */ }
         }
         if (!res) {
-          const audioBase64 = await blobToBase64(blob);
+          const audioBase64 = await dictationToBase64(blob);
           const classic: import('../../shared/types').TranscribeResponse =
             await window.parlys.transcribe({
               audioBase64,
@@ -158,37 +167,40 @@ export function MainView() {
         }
         setLastLatencyMs(Date.now() - t0);
         if (!res.ok) {
+          retainAudio(blob);
           setLastError(res.error || 'Erreur inconnue');
-          setRecState('error');
+          setRecState('error', true);
           return;
         }
-        // Main already injected directly (no renderer round-trip) — only
-        // paste here if it didn't. Avoids a double paste.
-        if (settings.autoInject && res.finalText && !res.injected) {
-          await window.parlys.injectText(res.finalText);
-        }
         setLastTranscript(res.finalText);
-        setRecState('idle');
+        if (!res.empty) setRecState('idle');
         setLastError('');
         // Soft-failure feedback: tell the user when the result silently
         // degraded instead of presenting it as a clean success.
-        if (res.empty) setLastWarning('Aucune parole détectée — audio inaudible ?');
-        else if (res.translateFailed) setLastWarning('Traduction indisponible — texte source affiché.');
-        else if (res.postProcessFailed) setLastWarning('Mode non appliqué (erreur LLM) — texte brut affiché.');
-        else if (stats?.truncatedMs && stats.truncatedMs > 0) {
-          setLastWarning(`Dictée très longue : les ${Math.round(stats.truncatedMs / 1000)} premières secondes ont été tronquées (limite 5 min).`);
+        if (res.empty) {
+          retainAudio(blob);
+          setLastError('Aucune parole reconnue dans cet enregistrement.');
+          setRecState('error', true);
         }
-        else setLastWarning('');
+        else if (res.injectionFailed) setLastWarning([stats?.warning, 'Insertion automatique incomplète ou impossible. Le texte reste disponible dans le presse-papiers.'].filter(Boolean).join(' '));
+        else if (res.translateFailed) setLastWarning([stats?.warning, 'Traduction indisponible — texte source affiché.'].filter(Boolean).join(' '));
+        else if (res.postProcessFailed) setLastWarning([stats?.warning, 'Mode non appliqué (erreur LLM) — texte brut affiché.'].filter(Boolean).join(' '));
+        else if (stats?.truncatedMs && stats.truncatedMs > 0) {
+          setLastWarning(`Les ${Math.ceil(stats.truncatedMs / 1000)} premières secondes de la prise manquent.`);
+        }
+        else setLastWarning(stats?.warning || '');
         loadHistory();
       } catch (err: any) {
+        retainAudio(blob);
         setLastError(err?.message || String(err));
-        setRecState('error');
+        setRecState('error', true);
       }
     },
     // stop() decided not to ship (no speech / dead mic / too short). Mirror
     // the res.empty UX: back to idle with a dismissible warning badge — and
     // never leave the big button stuck on 'recording'.
     onDrop: (reason) => {
+      dictationEpochRef.current++;
       setAudioLevel(0);
       setLastWarning(reason);
       setRecState('idle');
@@ -246,7 +258,9 @@ export function MainView() {
   });
 
   const toggle = async () => {
-    const current = recStateRef.current;
+    const current = useStore.getState().recState;
+    if (current === 'processing') return;
+    if (current !== 'recording') clearAudio();
     const useContinuous = settings.interpreterEnabled && settings.interpreterContinuous;
 
     if (useContinuous) {
@@ -259,9 +273,9 @@ export function MainView() {
         setRecState('idle');
         setAudioLevel(0);
       } else {
+        if (!useStore.getState().beginRecording()) return;
         setLastError('');
         setLastTranscript('');
-        setRecState('recording');
         // The continuous interpreter opens its OWN mic stream. Suspend the
         // always-warm dictation recorder's AudioContext so we don't run two
         // capture pipelines on the same device simultaneously (WASAPI
@@ -286,21 +300,24 @@ export function MainView() {
     if (current === 'recording') {
       recorder.stop();
     } else if (current === 'idle' || current === 'error') {
+      if (!useStore.getState().beginRecording()) return;
       setLastError('');
       setLastTranscript('');
-      setRecState('recording');
+      dictationEpochRef.current++;
       // Same trick as the continuous branch above: warm the HTTPS
       // sockets while the user is still speaking.
       try { (window.parlys as any).prewarm?.(); } catch { /* best-effort */ }
       await recorder.start();
     }
   };
+  const toggleRef = useRef(toggle);
+  toggleRef.current = toggle;
 
   // Global toggle shortcut from main. Registered ONCE so there is never
   // a gap between unsubscribe-old and subscribe-new during rapid state
   // transitions; the toggle() above reads the ref, not the closure.
   useEffect(() => {
-    const unsub = window.parlys.onToggleRecording(() => toggle());
+    const unsub = window.parlys.onToggleRecording(() => toggleRef.current());
     return () => unsub?.();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -311,15 +328,16 @@ export function MainView() {
   // effect re-running (same contract as CompactView).
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (useStore.getState().view !== 'main') return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      if (e.code === 'Space' && !e.repeat) { e.preventDefault(); toggle(); }
+      if (e.code === 'Space' && !e.repeat) { e.preventDefault(); toggleRef.current(); }
       // Route Escape through toggle() (which only stops when already
       // recording). Calling recorder.stop() directly was wrong in continuous
       // interpreter mode: it left the suspended dictation recorder's
       // AudioContext suspended forever (continuous.stop() + recorder.resume()
       // never ran). toggle()'s stop branch handles both modes correctly.
-      if (e.code === 'Escape' && recStateRef.current === 'recording') { toggle(); }
+      if (e.code === 'Escape' && useStore.getState().recState === 'recording') { toggleRef.current(); }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
@@ -461,6 +479,7 @@ export function MainView() {
                     <AlertCircle size={14} /> Oups, une erreur
                   </div>
                   <div className="text-white/50 text-xs mt-0.5 max-w-md">{lastError}</div>
+                  {recoveryUrl && <a className="btn btn-ghost text-xs" href={recoveryUrl} download="Dictee-Parlys.wav">Enregistrer l’audio</a>}
                 </>
               )}
             </div>

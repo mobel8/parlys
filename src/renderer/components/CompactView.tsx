@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Mic, Square, Loader2, AlertCircle, Check, Maximize2 } from 'lucide-react';
 import { useStore } from '../stores/useStore';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
-import { blobToBase64 } from '../lib/blob';
+import { useRecoveryAudio } from '../hooks/useRecoveryAudio';
+import { dictationToBase64 } from '../lib/blob';
 
 /**
  * Compact pill widget — Superwhisper-style floating badge.
@@ -41,11 +42,16 @@ export function CompactView() {
   } = useStore();
 
   const [justDone, setJustDone] = useState(false);
+  const [wasInjected, setWasInjected] = useState(false);
+  const { recoveryUrl, retainAudio, clearAudio } = useRecoveryAudio();
+  const [lastWarning, setLastWarning] = useState('');
 
   // Speculative transcription bookkeeping: id of the last speculative
   // request actually DISPATCHED to main (the recorder may report a spec id
   // whose IPC we haven't finished sending — commit would miss, we fall back).
   const dispatchedSpecRef = useRef<string | null>(null);
+  const dictationEpochRef = useRef(0);
+  useEffect(() => () => { dictationEpochRef.current++; }, []);
 
   // BENIGN errors ("no speech detected", clip too short/inaudible) are
   // transient information, not actionable failures — they auto-clear back
@@ -57,11 +63,11 @@ export function CompactView() {
   const clearBenignTimer = () => {
     if (benignErrorTimer.current) { clearTimeout(benignErrorTimer.current); benignErrorTimer.current = null; }
   };
-  const showError = (msg: string) => {
+  const showError = (msg: string, audioAvailable = false) => {
     clearBenignTimer();
     setLastError(msg);
-    setRecState('error');
-    if (BENIGN_ERROR.test(msg)) {
+    setRecState('error', audioAvailable);
+    if (!audioAvailable && BENIGN_ERROR.test(msg)) {
       benignErrorTimer.current = setTimeout(() => {
         benignErrorTimer.current = null;
         // Only clear if we're STILL showing that transient error — a new
@@ -83,8 +89,10 @@ export function CompactView() {
     // stop, the Whisper round-trip already happened inside their natural
     // pause → the commit in onStop pastes near-instantly.
     onSpeculativeReady: async (blob, mimeType, _audioMs, stats, specId) => {
+      const epoch = dictationEpochRef.current;
       try {
-        const audioBase64 = await blobToBase64(blob);
+        const audioBase64 = await dictationToBase64(blob);
+        if (epoch !== dictationEpochRef.current) return;
         dispatchedSpecRef.current = specId;
         void window.parlys.transcribe({
           audioBase64,
@@ -101,29 +109,33 @@ export function CompactView() {
       } catch { /* base64 failed — classic path at stop */ }
     },
     onStop: async (blob, mimeType, audioMs, stats) => {
+      dictationEpochRef.current++;
       setRecState('processing');
       setAudioLevel(0);
       const t0 = Date.now();
       const finish = async (res: import('../../shared/types').TranscribeResponse) => {
         setLastLatencyMs(Date.now() - t0);
         if (!res.ok) {
-          showError(res.error || 'Erreur inconnue');
+          retainAudio(blob);
+          showError(res.error || 'Erreur inconnue', true);
           return;
         }
         // Empty / inaudible recording — don't flash "Injecté" as if it worked.
         if (res.empty || !res.finalText) {
-          showError('Aucune parole détectée');
+          retainAudio(blob);
+          showError('Aucune parole détectée', true);
           return;
         }
-        // Main already injected directly (no renderer round-trip) — only
-        // paste here if it didn't (res.injected false, e.g. native path
-        // unavailable). Avoids a double paste.
-        if (settings.autoInject && res.finalText && !res.injected) {
-          await window.parlys.injectText(res.finalText);
-        }
+        setWasInjected(!!res.injected);
         setLastTranscript(res.finalText);
         setRecState('idle');
         setLastError('');
+        setLastWarning([
+          stats?.warning,
+          res.injectionFailed && 'Insertion automatique incomplète ou impossible. Le texte reste disponible dans le presse-papiers.',
+          res.translateFailed && 'Traduction indisponible : texte source conservé.',
+          res.postProcessFailed && 'Mode non appliqué : texte brut conservé.',
+        ].filter(Boolean).join(' '));
         // Flash "done" state briefly before returning to idle label.
         setJustDone(true);
         setTimeout(() => setJustDone(false), 1500);
@@ -141,7 +153,7 @@ export function CompactView() {
             if (res && !res.specMiss) { await finish(res); return; }
           } catch { /* classic below */ }
         }
-        const audioBase64 = await blobToBase64(blob);
+        const audioBase64 = await dictationToBase64(blob);
         const res = await window.parlys.transcribe({
           audioBase64,
           mimeType,
@@ -154,12 +166,14 @@ export function CompactView() {
         });
         await finish(res);
       } catch (err: any) {
-        showError(err?.message || String(err));
+        retainAudio(blob);
+        showError(err?.message || String(err), true);
       }
     },
     // stop() decided not to ship (no speech / dead mic / too short) —
     // explanatory note; the benign ones self-clear after 3 s (showError).
     onDrop: (reason) => {
+      dictationEpochRef.current++;
       setAudioLevel(0);
       showError(reason);
     },
@@ -178,12 +192,15 @@ export function CompactView() {
   recStateRef.current = recState;
 
   const toggle = async () => {
-    const current = recStateRef.current;
+    const current = useStore.getState().recState;
     if (current === 'recording') { recorder.stop(); return; }
     if (current === 'processing') return;
+    if (!useStore.getState().beginRecording()) return;
+    clearAudio();
     clearBenignTimer();
     setLastError('');
-    setRecState('recording');
+    setLastWarning('');
+    dictationEpochRef.current++;
     // Fire TLS warm-up for Groq the moment recording begins — by the
     // time the user stops speaking the HTTPS socket is hot, shaving
     // 40-80 ms off the Whisper round-trip. The compact pill flow was
@@ -191,6 +208,8 @@ export function CompactView() {
     try { (window.parlys as any).prewarm?.(); } catch { /* best-effort */ }
     await recorder.start();
   };
+  const toggleRef = useRef(toggle);
+  toggleRef.current = toggle;
 
   // Global shortcut forwarded from main. Registered ONCE so we never
   // double-register during rapid state changes, and dispatches through
@@ -198,7 +217,7 @@ export function CompactView() {
   useEffect(() => {
     const unsub = window.parlys.onToggleRecording(() => {
       try { window.parlys.log?.('[compact] ON_TOGGLE_RECORDING received, recState=', recStateRef.current); } catch {}
-      toggle();
+      toggleRef.current();
     });
     return () => unsub?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -215,7 +234,7 @@ export function CompactView() {
     const handler = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.code === 'Space' && !e.repeat) { e.preventDefault(); toggle(); }
+      if (e.code === 'Space' && !e.repeat) { e.preventDefault(); toggleRef.current(); }
       if (e.code === 'Escape' && recStateRef.current === 'recording') recorder.stop();
     };
     window.addEventListener('keydown', handler);
@@ -275,7 +294,7 @@ export function CompactView() {
   // outside the tiny idle capsule. States now only recolor the SAME
   // mic + body + expand row, all contained in the always-painted dark
   // pill. `is-idle` merely dims it slightly (CSS opacity).
-  const isTrueIdle = recState === 'idle' && !justDone;
+  const isTrueIdle = recState === 'idle' && !justDone && !lastWarning;
 
   return (
     <div
@@ -292,7 +311,7 @@ export function CompactView() {
         >
           {recState === 'processing' ? <Loader2 size={15} className="animate-spin" /> :
            recState === 'recording'  ? <Square size={11} fill="currentColor" /> :
-           recState === 'error'      ? <AlertCircle size={14} /> :
+           recState === 'error' || (recState === 'idle' && lastWarning) ? <AlertCircle size={14} /> :
            justDone                  ? <Check size={14} /> :
                                        <Mic size={14} />}
         </button>
@@ -313,13 +332,16 @@ export function CompactView() {
             // No JS slice — CSS (nowrap + ellipsis) truncates to the real
             // ~80px body width, so the ellipsis always lands correctly.
             // Full text stays in the title attribute.
+            recoveryUrl ? <a className="pill-label pill-label-amber no-drag" title={lastError + ' — Enregistrer la dictée en WAV'} href={recoveryUrl} download="Dictee-Parlys.wav">Sauver l’audio</a> :
             <span className="pill-label pill-label-amber" title={lastError}>
               {lastError || 'Erreur'}
             </span>
+          ) : lastWarning ? (
+            <span className="pill-label pill-label-amber" title={lastWarning}>{lastWarning}</span>
           ) : justDone ? (
             // Drop the latency suffix in compact — it overflows the ~80px
             // body. The full stat lives in the comfortable view.
-            <span className="pill-label pill-label-green">Injecté</span>
+            <span className="pill-label pill-label-green">{wasInjected ? 'Injecté' : 'Transcrit'}</span>
           ) : lastTranscript ? (
             <span className="pill-label pill-label-faded" title={lastTranscript}>
               {lastTranscript}
